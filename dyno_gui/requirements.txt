@@ -1,0 +1,4 @@
+pyx2cscope>=0.7.1
+PyQt5
+pyqtgraph
+numpy
