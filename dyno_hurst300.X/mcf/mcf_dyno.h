@@ -57,6 +57,7 @@ typedef struct
     float    blendRpm;        /* load models: the sign of the speed fades in over +-blendRpm (standstill: no chatter) */
     float    loadMaxNm;       /* load models: |loadNm| limit                                                          */
     float    speedLimitRpm;   /* torque mode: torque fades out above this speed in the direction of the torque (0 = off) */
+    float    idTestA;         /* controller auto tuning: step added to the d current reference while running [A]     */
 
     /* ---- outputs / monitor ---- */
     uint16_t phase;           /* TRAP: 0 delay, 1 rise, 2 high, 3 fall, 4 low, 5 done                               */

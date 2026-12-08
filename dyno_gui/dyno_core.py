@@ -140,6 +140,91 @@ class Profile:
         return "", "", [], []
 
 
+# --------------------------------------------------------------------------------------------------
+# angle dependent load tables from CSV
+# --------------------------------------------------------------------------------------------------
+@dataclass
+class AngleLoad:
+    """One angle dependent load profile: load [Nm] over mechanical angle [deg], optional time stamps [s]."""
+    name: str
+    angle: List[float]
+    load: List[float]
+    time: Optional[List[float]] = None
+
+
+def _num(s: str) -> float:
+    return float(s.strip().replace(",", "."))      # accept decimal comma (Excel, de/at)
+
+
+def load_angle_csv(path: str) -> Dict[str, AngleLoad]:
+    """Read angle dependent load profiles from a CSV file.
+
+    Wide format (one angle column, one column per profile):
+        angle_deg;time_s;profile_a;profile_b
+        0;0.000;0.02;0.05
+    Long format (a 'profile' column selects the profile):
+        profile,angle_deg,load_nm[,time_s]
+    Column names are matched case-insensitively: angle* / deg* = angle, time* / t_s / t = time, profile* /
+    name = profile name; every other numeric column is a load profile in Nm.  ',' ';' or tab delimiters.
+    If there is no time column, the time of a point has to be derived from a speed (AngleLoad.time is None).
+    """
+    with open(path, "r", encoding="utf-8-sig", newline="") as f:
+        text = f.read()
+    lines = [ln for ln in text.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+    if len(lines) < 2:
+        raise ValueError("CSV needs a header and at least one data row")
+    delim = max((";", "\t", ","), key=lambda d: lines[0].count(d))
+    rows = list(csv.reader(lines, delimiter=delim))
+    head = [h.strip() for h in rows[0]]
+    low = [h.lower() for h in head]
+
+    def find(*prefixes, exact=()):
+        for i, h in enumerate(low):
+            if h in exact or any(h.startswith(p) for p in prefixes):
+                return i
+        return None
+
+    ia = find("angle", "deg", "winkel")
+    if ia is None:
+        raise ValueError("no angle column (name it 'angle_deg')")
+    it = find("time", exact=("t", "t_s", "t[s]", "zeit"))
+    ip = find("profile", "name")
+    out: Dict[str, AngleLoad] = {}
+
+    def add(name, a, v, t):
+        p = out.setdefault(name, AngleLoad(name, [], [], [] if t is not None else None))
+        p.angle.append(a)
+        p.load.append(v)
+        if p.time is not None and t is not None:
+            p.time.append(t)
+
+    try:
+        if ip is not None:                                      # long format
+            iv = next((i for i in range(len(head)) if i not in (ia, it, ip)), None)
+            if iv is None:
+                raise ValueError("no load column")
+            for r in rows[1:]:
+                add(r[ip].strip(), _num(r[ia]), _num(r[iv]), _num(r[it]) if it is not None else None)
+        else:                                                   # wide format
+            cols = [i for i in range(len(head)) if i not in (ia, it)]
+            if not cols:
+                raise ValueError("no load column")
+            for r in rows[1:]:
+                a = _num(r[ia])
+                t = _num(r[it]) if it is not None else None
+                for i in cols:
+                    add(head[i] or f"col{i + 1}", a, _num(r[i]), t)
+    except (ValueError, IndexError) as e:
+        raise ValueError(f"bad CSV data: {e}") from e
+    for p in out.values():                                      # sort by angle (time follows)
+        order = sorted(range(len(p.angle)), key=p.angle.__getitem__)
+        p.angle = [p.angle[i] for i in order]
+        p.load = [p.load[i] for i in order]
+        if p.time is not None:
+            p.time = [p.time[i] for i in order]
+    return out
+
+
 class ProfileEngine:
     """Python port of the firmware trapezoid / load engine (preview and simulator)."""
 
@@ -212,6 +297,7 @@ class DynoLink:
     def __init__(self, port: str, elf: str, baud: int = 115200, motor: int = 0, hb_timeout_ms: int = 1000):
         from pyx2cscope.x2cscope import X2CScope  # imported late: --sim and --help work without hardware
         self.prefix = f"mcf.motor[{motor}]."
+        self.motor = motor
         self.hb_timeout_ms = hb_timeout_ms
         self._vars = {}
         self._hb = 0
@@ -225,6 +311,9 @@ class DynoLink:
         v = self._vars.get(name)
         if v is None:
             v = self.x2c.get_variable(self.prefix + name)
+            if v is None and self.motor == 0:
+                # pyx2cscope lists members of a struct array with the index at the end: mcf.motor.sys.state[0]
+                v = self.x2c.get_variable(f"mcf.motor.{name}[0]")
             if v is None:
                 raise KeyError(f"variable '{self.prefix + name}' not in the ELF (is the firmware built with the dyno code?)")
             self._vars[name] = v
@@ -419,6 +508,63 @@ class SimLink(DynoLink):
         d["state_name"] = STATE_NAMES[int(d["sys.state"])]
         self.last = d
         return d
+
+
+# --------------------------------------------------------------------------------------------------
+# serial port discovery
+# --------------------------------------------------------------------------------------------------
+DYNO_PROCESSOR = "X2C_GENERIC_MICROCHIP_DSPIC33A"
+DYNO_APP_VERSION = 0x0800           # X2C_APP_VERSION in the firmware's diagnostics.c
+DYNO_BAUD_RATES = (115200, 460800)
+
+
+def list_serial_ports() -> List[Tuple[str, str]]:
+    """(device, description) of every serial port of the system."""
+    from serial.tools import list_ports
+    return [(p.device, p.description) for p in sorted(list_ports.comports())]
+
+
+def probe_port(port: str, baud: int, timeout: float = 0.3) -> Optional[Tuple[str, int]]:
+    """Ask for the X2Cscope device info (reads only).  (processor, application version) or None if nothing answers.
+    Raises serial.SerialException if the port cannot be opened (e.g. used by another program)."""
+    from mchplnet.interfaces.uart import LNetSerial
+    from mchplnet.lnet import LNet
+    itf = LNetSerial(port=port, baud_rate=baud)
+    try:
+        itf._open_port()
+        itf.serial.timeout = timeout
+        itf.serial.reset_input_buffer()
+        try:
+            info = LNet(itf, handshake=False).get_device_info()
+        except Exception:  # noqa: BLE001 - silence or a foreign protocol
+            return None
+        return str(info.processor_id) if info.uc_width else "unknown", info.app_version
+    finally:
+        itf.stop()
+
+
+def find_dyno(baud: int = 115200, progress=lambda text: None, cancelled=lambda: False):
+    """Probe all serial ports for the dyno, 'baud' first.  Returns ((port, baud) or None, [one report line per port])."""
+    report = []
+    for port, _ in list_serial_ports():
+        found = "no answer"
+        for b in dict.fromkeys((baud,) + DYNO_BAUD_RATES):
+            if cancelled():
+                return None, report
+            progress(f"searching the dyno: {port} @ {b} ...")
+            try:
+                reply = probe_port(port, b)
+            except Exception as e:  # noqa: BLE001
+                found = f"cannot open ({e})"
+                break
+            if reply is None:
+                continue
+            if reply == (DYNO_PROCESSOR, DYNO_APP_VERSION):
+                return (port, b), report + [f"{port}: dyno found @ {b}"]
+            found = f"other X2Cscope target ({reply[0]}, application version 0x{reply[1]:04X})"
+            break
+        report.append(f"{port}: {found}")
+    return None, report
 
 
 def open_link(port: Optional[str], elf: Optional[str], baud: int, motor: int, sim: bool = False,

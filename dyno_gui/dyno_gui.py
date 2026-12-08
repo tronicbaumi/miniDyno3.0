@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """dyno_gui.py -- miniDyno control GUI (PyQt5 + pyqtgraph + pyx2cscope).
 
-  python dyno_gui.py                                  # then pick port / ELF in the window
+  python dyno_gui.py                                  # searches all COM ports for the dyno (Settings menu)
   python dyno_gui.py --port COM5 --elf x.elf --profile-file p.json --autostart
   python dyno_gui.py --sim                            # offline demo
 
@@ -9,6 +9,7 @@ The profile engine runs in the firmware; the GUI writes its parameters, starts /
 Use the same JSON profile files with dyno_cli.py.
 """
 import argparse
+import os
 import sys
 import time
 from collections import deque
@@ -16,8 +17,12 @@ from collections import deque
 import pyqtgraph as pg
 from PyQt5 import QtCore, QtWidgets
 
-from dyno_core import PROFILE_LABELS, CsvLog, Profile, open_link
+from dyno_core import PROFILE_LABELS, CsvLog, Profile, find_dyno, list_serial_ports, load_angle_csv, open_link
 from dyno_cli import add_connection_args, add_profile_args, build_profile
+from dyno_tune_dialog import TuneDialog
+
+DEFAULT_ELF = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "dyno_hurst300.X",
+                                            "out", "dyno_hurst300", "dyno_hurst300.elf"))
 
 # (attribute, label, unit, min, max, step, decimals, kinds that show it)
 ALL = ("const", "trap", "fan", "constload", "angle")
@@ -64,6 +69,172 @@ def big_label(title, unit):
     return box, val
 
 
+COLORS = ["#1f77b4", "#d62728", "#2ca02c", "#ff7f0e", "#9467bd", "#8c564b", "#e377c2", "#17becf"]
+
+
+class AngleCsvDialog(QtWidgets.QDialog):
+    """Load an angle dependent load CSV and plot the selected profiles: load over angle and load over time."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Angle dependent load - CSV profiles")
+        self.resize(1000, 700)
+        self.profiles = {}
+        root = QtWidgets.QHBoxLayout(self)
+        left = QtWidgets.QVBoxLayout()
+        root.addLayout(left, 0)
+        b = QtWidgets.QPushButton("Load CSV...")
+        b.clicked.connect(self._open)
+        left.addWidget(b)
+        self.lbl = QtWidgets.QLabel("no file")
+        self.lbl.setWordWrap(True)
+        self.lbl.setMaximumWidth(240)
+        left.addWidget(self.lbl)
+        left.addWidget(QtWidgets.QLabel("Profiles (multi-select):"))
+        self.lst = QtWidgets.QListWidget()
+        self.lst.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
+        self.lst.setMaximumWidth(240)
+        self.lst.itemSelectionChanged.connect(self._plot)
+        left.addWidget(self.lst, 1)
+        self.s_rpm = QtWidgets.QDoubleSpinBox()
+        self.s_rpm.setRange(1, 7000)
+        self.s_rpm.setValue(100)
+        self.s_rpm.setSuffix(" rpm")
+        self.s_rpm.valueChanged.connect(self._plot)
+        form = QtWidgets.QFormLayout()
+        form.addRow("Speed (for profiles without time column)", self.s_rpm)
+        left.addLayout(form)
+        self.info = QtWidgets.QLabel("")
+        self.info.setWordWrap(True)
+        self.info.setMaximumWidth(240)
+        left.addWidget(self.info)
+
+        pg.setConfigOptions(antialias=False, background="w", foreground="k")
+        gl = pg.GraphicsLayoutWidget()
+        root.addWidget(gl, 1)
+        self.p_ang = gl.addPlot(row=0, col=0)
+        self.p_ang.setLabel("bottom", "mechanical angle", "deg")
+        self.p_ang.setLabel("left", "load torque", "Nm")
+        self.p_ang.showGrid(x=True, y=True)
+        self.p_ang.addLegend()
+        self.p_t = gl.addPlot(row=1, col=0)
+        self.p_t.setLabel("bottom", "time", "s")
+        self.p_t.setLabel("left", "load torque", "Nm")
+        self.p_t.showGrid(x=True, y=True)
+        self.p_t.addLegend()
+
+    def _open(self):
+        p, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Angle dependent load CSV", "", "CSV (*.csv *.txt);;all (*)")
+        if not p:
+            return
+        try:
+            self.profiles = load_angle_csv(p)
+        except Exception as e:  # noqa: BLE001
+            self.lbl.setText(f"load failed: {e}")
+            return
+        self.lbl.setText(p)
+        self.lst.blockSignals(True)
+        self.lst.clear()
+        self.lst.addItems(list(self.profiles))
+        self.lst.selectAll()
+        self.lst.blockSignals(False)
+        self._plot()
+
+    def _plot(self, *_):
+        self.p_ang.clear()
+        self.p_t.clear()
+        notes = []
+        for i, item in enumerate(self.lst.selectedItems()):
+            pr = self.profiles[item.text()]
+            pen = pg.mkPen(COLORS[i % len(COLORS)], width=2)
+            self.p_ang.plot(pr.angle, pr.load, pen=pen, name=pr.name)
+            if pr.time is not None:
+                t = pr.time
+                src = "time column"
+            else:
+                t = [a / (6.0 * self.s_rpm.value()) for a in pr.angle]      # deg / (deg/s)
+                src = f"derived at {self.s_rpm.value():g} rpm"
+            self.p_t.plot(t, pr.load, pen=pen, name=pr.name)
+            notes.append(f"{pr.name}: {len(pr.angle)} pts, {min(pr.load):.4g} .. {max(pr.load):.4g} Nm, "
+                         f"{pr.angle[0]:g}..{pr.angle[-1]:g} deg, t_end {t[-1]:.4g} s ({src})")
+        self.info.setText("\n".join(notes))
+
+
+class ScanThread(QtCore.QThread):
+    """Runs find_dyno() in the background: opening some ports (Bluetooth) takes seconds."""
+    progress = QtCore.pyqtSignal(str)
+    result = QtCore.pyqtSignal(object, list)
+
+    def __init__(self, baud, parent=None):
+        super().__init__(parent)
+        self.baud = baud
+
+    def run(self):
+        try:
+            found, report = find_dyno(self.baud, self.progress.emit, self.isInterruptionRequested)
+        except Exception as e:  # noqa: BLE001
+            found, report = None, [f"port search failed: {e}"]
+        self.result.emit(found, report)
+
+
+class ConnectionDialog(QtWidgets.QDialog):
+    """Port, ELF file, baud rate and simulator selection."""
+
+    def __init__(self, port, elf, baud, sim, connected, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Connection settings")
+        self.setMinimumWidth(520)
+        f = QtWidgets.QFormLayout(self)
+        self.c_port = QtWidgets.QComboBox()
+        self._fill_ports(port)
+        b_ref = QtWidgets.QPushButton("Refresh")
+        b_ref.setAutoDefault(False)
+        b_ref.clicked.connect(lambda: self._fill_ports(self.c_port.currentData()))
+        port_row = QtWidgets.QHBoxLayout()
+        port_row.addWidget(self.c_port, 1)
+        port_row.addWidget(b_ref)
+        self.e_elf = QtWidgets.QLineEdit(elf)
+        b_elf = QtWidgets.QPushButton("...")
+        b_elf.setMaximumWidth(30)
+        b_elf.setAutoDefault(False)
+        b_elf.clicked.connect(self._pick_elf)
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(self.e_elf)
+        row.addWidget(b_elf)
+        self.s_baud = QtWidgets.QSpinBox()
+        self.s_baud.setRange(1200, 4000000)
+        self.s_baud.setValue(baud)
+        self.c_sim = QtWidgets.QCheckBox("Simulator (no hardware)")
+        self.c_sim.setChecked(sim)
+        f.addRow("Port", port_row)
+        f.addRow("ELF", row)
+        f.addRow("Baud", self.s_baud)
+        f.addRow(self.c_sim)
+        if connected:
+            f.addRow(QtWidgets.QLabel("Changes apply at the next connect."))
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        f.addRow(bb)
+
+    def _fill_ports(self, selected):
+        self.c_port.clear()
+        self.c_port.addItem("Auto-detect (search all ports)", "")
+        for dev, desc in list_serial_ports():
+            self.c_port.addItem(desc if dev in desc else f"{dev}  -  {desc}", dev)
+        if selected and self.c_port.findData(selected) < 0:
+            self.c_port.addItem(f"{selected}  (not present)", selected)
+        self.c_port.setCurrentIndex(max(0, self.c_port.findData(selected)))
+
+    def _pick_elf(self):
+        p, _ = QtWidgets.QFileDialog.getOpenFileName(self, "ELF", self.e_elf.text(), "ELF (*.elf);;all (*)")
+        if p:
+            self.e_elf.setText(p)
+
+    def values(self):
+        return self.c_port.currentData(), self.e_elf.text().strip(), self.s_baud.value(), self.c_sim.isChecked()
+
+
 class Win(QtWidgets.QMainWindow):
     def __init__(self, args):
         super().__init__()
@@ -74,8 +245,14 @@ class Win(QtWidgets.QMainWindow):
         self.running = False
         self.paused = False
         self.win_s = 60.0
+        self.port = args.port or ""                     # "" = auto-detect
+        self.elf = args.elf or (DEFAULT_ELF if os.path.isfile(DEFAULT_ELF) else "")
+        self.scan = None
+        self.settings = QtCore.QSettings("miniDyno", "dyno_gui")
+        self.baud, self.sim = args.baud, args.sim
         self.buf = {k: deque() for k in ("t", "ref", "torque", "speed", "power", "elec")}
         self._build()
+        self._build_menu()
         self.timer = QtCore.QTimer(self)
         self.timer.timeout.connect(self._poll)
         if args.profile_file or any(getattr(args, k, None) is not None for k in ("kind", "level", "low", "high")):
@@ -88,6 +265,8 @@ class Win(QtWidgets.QMainWindow):
             QtCore.QTimer.singleShot(100, self._connect)
             if args.autostart:
                 QtCore.QTimer.singleShot(600, self._start)
+        elif not args.port and self.elf and self.a_auto_start.isChecked():
+            QtCore.QTimer.singleShot(100, self._auto_connect)
 
     # ---------------------------------------------------------------- UI
     def _build(self):
@@ -100,30 +279,6 @@ class Win(QtWidgets.QMainWindow):
         left_w.setLayout(left)
         left_w.setFixedWidth(420)
         root.addWidget(left_w, 0)
-
-        g = QtWidgets.QGroupBox("Connection")
-        f = QtWidgets.QFormLayout(g)
-        self.e_port = QtWidgets.QLineEdit(self.args.port or "")
-        self.e_elf = QtWidgets.QLineEdit(self.args.elf or "")
-        b_elf = QtWidgets.QPushButton("...")
-        b_elf.setMaximumWidth(30)
-        b_elf.clicked.connect(self._pick_elf)
-        row = QtWidgets.QHBoxLayout()
-        row.addWidget(self.e_elf)
-        row.addWidget(b_elf)
-        self.s_baud = QtWidgets.QSpinBox()
-        self.s_baud.setRange(1200, 4000000)
-        self.s_baud.setValue(self.args.baud)
-        self.c_sim = QtWidgets.QCheckBox("Simulator (no hardware)")
-        self.c_sim.setChecked(self.args.sim)
-        self.b_conn = QtWidgets.QPushButton("Connect")
-        self.b_conn.clicked.connect(self._toggle_connect)
-        f.addRow("Port", self.e_port)
-        f.addRow("ELF", row)
-        f.addRow("Baud", self.s_baud)
-        f.addRow(self.c_sim)
-        f.addRow(self.b_conn)
-        left.addWidget(g)
 
         g = QtWidgets.QGroupBox("Profile")
         f = QtWidgets.QFormLayout(g)
@@ -159,15 +314,6 @@ class Win(QtWidgets.QMainWindow):
         left.addWidget(g)
 
         row = QtWidgets.QHBoxLayout()
-        b = QtWidgets.QPushButton("Load...")
-        b.clicked.connect(self._load)
-        row.addWidget(b)
-        b = QtWidgets.QPushButton("Save...")
-        b.clicked.connect(self._save)
-        row.addWidget(b)
-        left.addLayout(row)
-
-        row = QtWidgets.QHBoxLayout()
         self.b_start = QtWidgets.QPushButton("START")
         self.b_start.setStyleSheet("background:#2e7d32;color:white;font-weight:bold;padding:8px")
         self.b_start.clicked.connect(self._start)
@@ -187,9 +333,6 @@ class Win(QtWidgets.QMainWindow):
         row.addWidget(self.b_pause)
         left.addLayout(row)
         row = QtWidgets.QHBoxLayout()
-        b = QtWidgets.QPushButton("Record CSV...")
-        b.clicked.connect(self._record)
-        row.addWidget(b)
         self.s_win = QtWidgets.QSpinBox()
         self.s_win.setRange(5, 3600)
         self.s_win.setValue(60)
@@ -250,14 +393,81 @@ class Win(QtWidgets.QMainWindow):
         self.c_pv = pv.plot(pen=pg.mkPen("k", width=2))
         gl.ci.layout.setRowStretchFactor(3, 1)
 
+    # ---------------------------------------------------------------- menu
+    def _action(self, menu, text, slot, shortcut=None):
+        a = menu.addAction(text)
+        a.triggered.connect(lambda _=False: slot())
+        if shortcut:
+            a.setShortcut(shortcut)
+        return a
+
+    def _build_menu(self):
+        m = self.menuBar().addMenu("&File")
+        self._action(m, "&Load profile...", self._load, "Ctrl+O")
+        self._action(m, "&Save profile...", self._save, "Ctrl+S")
+        m.addSeparator()
+        self._action(m, "&Angle load CSV profiles...", self._angle_csv)
+        self.a_record = self._action(m, "&Record CSV...", self._record, "Ctrl+R")
+        self.a_record.setCheckable(True)
+        m.addSeparator()
+        self._action(m, "E&xit", self.close, "Ctrl+Q")
+
+        m = self.menuBar().addMenu("&Settings")
+        self.a_conn = self._action(m, "&Connect", self._toggle_connect, "Ctrl+K")
+        self.a_auto = self._action(m, "&Auto-connect (search all ports)", self._auto_connect, "Ctrl+Shift+K")
+        self.a_auto_start = m.addAction("Auto-connect at s&tartup")
+        self.a_auto_start.setCheckable(True)
+        self.a_auto_start.setChecked(self.settings.value("autoconnect", True, type=bool))
+        self.a_auto_start.toggled.connect(lambda v: self.settings.setValue("autoconnect", v))
+        m.addSeparator()
+        self.a_settings = self._action(m, "Connection &settings...", self._connection_settings, "Ctrl+,")
+
+        m.addSeparator()
+        self._action(m, "Auto-&tune controllers...", self._auto_tune)
+
+        m = self.menuBar().addMenu("&Help")
+        self._action(m, "&Quick help", self._help, "F1")
+        self._action(m, "&About", self._about)
+
+        self.l_conn = QtWidgets.QLabel("not connected")
+        self.statusBar().addPermanentWidget(self.l_conn)
+
+    def _auto_tune(self):
+        if not self.link:
+            QtWidgets.QMessageBox.information(self, "Auto-tune", "Connect to the dyno (or the simulator) first.")
+            return
+        if self.running:
+            QtWidgets.QMessageBox.information(self, "Auto-tune", "Stop the running profile first.")
+            return
+        self.timer.stop()                           # the tuning thread is the only user of the link now
+        try:
+            TuneDialog(self.link, self).exec_()
+        finally:
+            if self.link:
+                self.timer.start(50)
+
+    def _connection_settings(self):
+        dlg = ConnectionDialog(self.port, self.elf, self.baud, self.sim, self.link is not None, self)
+        if dlg.exec_() != QtWidgets.QDialog.Accepted:
+            return False
+        self.port, self.elf, self.baud, self.sim = dlg.values()
+        return True
+
+    def _help(self):
+        QtWidgets.QMessageBox.information(self, "Quick help", (
+            "1. Settings > Connection settings: COM port (or auto-detect), ELF file and baud rate, or the simulator.\n"
+            "2. Settings > Connect, or Auto-connect to search all COM ports for the dyno.\n"
+            "3. Pick a profile kind and its parameters, then press START. STOP lets the motor coast.\n\n"
+            "Settings > Auto-tune controllers: step response tuning of the current and speed controllers.\n\n"
+            "File menu: load / save profiles (JSON), view angle load CSV profiles, record measurements to CSV.\n\n"
+            "See README.md for profile definitions, sign conventions and safety notes."))
+
+    def _about(self):
+        QtWidgets.QMessageBox.about(self, "About miniDyno", "miniDyno 3.0\nControl GUI (PyQt5 + pyqtgraph + pyx2cscope)")
+
     # ---------------------------------------------------------------- helpers
     def _msg(self, text):
         self.status.setText(text)
-
-    def _pick_elf(self):
-        p, _ = QtWidgets.QFileDialog.getOpenFileName(self, "ELF", "", "ELF (*.elf);;all (*)")
-        if p:
-            self.e_elf.setText(p)
 
     def _kind(self):
         return self.c_kind.currentData()
@@ -309,6 +519,12 @@ class Win(QtWidgets.QMainWindow):
         self.pv.setTitle("Profile preview", size="9pt")
         self.c_pv.setData(x, y)
 
+    def _angle_csv(self):
+        if not hasattr(self, "angle_dlg"):
+            self.angle_dlg = AngleCsvDialog(self)
+        self.angle_dlg.show()
+        self.angle_dlg.raise_()
+
     def _load(self):
         p, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Load profile", "", "JSON (*.json)")
         if p:
@@ -327,11 +543,12 @@ class Win(QtWidgets.QMainWindow):
             self.log.close()
             self.log = None
             self._msg("recording stopped")
-            return
-        p, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Record CSV", "dyno_log.csv", "CSV (*.csv)")
-        if p:
-            self.log = CsvLog(p)
-            self._msg(f"recording to {p} (click again to stop)")
+        else:
+            p, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Record CSV", "dyno_log.csv", "CSV (*.csv)")
+            if p:
+                self.log = CsvLog(p)
+                self._msg(f"recording to {p} (File > Record CSV to stop)")
+        self.a_record.setChecked(self.log is not None)
 
     # ---------------------------------------------------------------- link
     def _toggle_connect(self):
@@ -340,15 +557,54 @@ class Win(QtWidgets.QMainWindow):
         else:
             self._connect()
 
-    def _connect(self):
+    def _have_elf(self):
+        if not self.elf and (not self._connection_settings() or not (self.elf or self.sim)):
+            self._msg("not connected: select the ELF file of the firmware")
+            return False
+        return True
+
+    def _auto_connect(self):
+        if self.link or self.scan or not self._have_elf():
+            return
+        self._set_scanning(True)
+        self.scan = ScanThread(self.baud, self)
+        self.scan.progress.connect(self._msg)
+        self.scan.result.connect(self._scan_done)
+        self.scan.start()
+
+    def _set_scanning(self, on):
+        for a in (self.a_conn, self.a_auto, self.a_settings):
+            a.setEnabled(not on)
+        self.l_conn.setText("searching..." if on else "not connected")
+
+    def _scan_done(self, found, report):
+        self.scan.wait()
+        self.scan = None
+        self._set_scanning(False)
+        if found:
+            self._connect(*found, sim=False)
+        else:
+            self._msg("dyno not found (is it powered and flashed?)\n" + "\n".join(report or ["no COM ports present"]))
+
+    def _connect(self, port=None, baud=None, sim=None):
+        sim = self.sim if sim is None else sim
+        port, baud = port or self.port, baud or self.baud
+        if not sim:
+            if not self._have_elf():
+                return
+            sim, port = self.sim, port or self.port             # the dialog may have changed them
+            if not sim and not port:
+                self._auto_connect()
+                return
         try:
-            self.link = open_link(self.e_port.text() or None, self.e_elf.text() or None, self.s_baud.value(), self.args.motor,
-                                  self.c_sim.isChecked())
+            self.link = open_link(port or None, self.elf or None, baud, self.args.motor, sim)
         except Exception as e:  # noqa: BLE001
             self._msg(f"connection failed: {e}")
             self.link = None
             return
-        self.b_conn.setText("Disconnect")
+        self.a_conn.setText("Dis&connect")
+        self.a_conn.setShortcut("Ctrl+K")
+        self.l_conn.setText("connected: simulator" if sim else f"connected: {port} @ {baud}")
         self._msg("connected")
         self.timer.start(50)
 
@@ -358,7 +614,9 @@ class Win(QtWidgets.QMainWindow):
             self._stop()
             self.link.close()
         self.link = None
-        self.b_conn.setText("Connect")
+        self.a_conn.setText("&Connect")
+        self.a_conn.setShortcut("Ctrl+K")
+        self.l_conn.setText("not connected")
         self._msg("disconnected")
 
     def _start(self):
@@ -439,6 +697,10 @@ class Win(QtWidgets.QMainWindow):
         self.c_pe.setData(ts, list(b["elec"]))
 
     def closeEvent(self, e):
+        if self.scan:
+            self.scan.result.disconnect()
+            self.scan.requestInterruption()
+            self.scan.wait()
         self._disconnect()
         if self.log:
             self.log.close()

@@ -545,6 +545,10 @@ static void CurrentLoop(MCF_MOTOR *m)
     float idRef = m->ctl.idqRef.d;
     float iqRef = m->ctl.idqRef.q + m->cog.ff;
 
+    /* d-axis step input of the host's current controller auto tuning (no torque on this surface magnet machine) */
+    if ((m->sys.state == MCF_ST_RUNNING) && (m->dyno.enable != 0u) && (m->dyno.run != 0u))
+        idRef += clampf(m->dyno.idTestA, -1.5f, 1.5f);
+
     if (m->sys.coastTracking)
     {
         idRef = iqRef = 0.0f;                                /* zero torque: no drive, no braking */

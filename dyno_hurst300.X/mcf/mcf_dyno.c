@@ -153,6 +153,7 @@ void MCF_DynoTick(MCF_MOTOR *m)
 
     if (d->run == 0u)                              /* idle: reference 0, profile restarts at the next run */
     {
+        d->idTestA = 0.0f;                         /* a stop or heartbeat loss also removes the test current */
         d->phase = 0u;  d->cycles = 0u;  d->x.phaseT = 0.0f;  d->x.ms = 0u;  d->tProfile = 0.0f;
     }
     else

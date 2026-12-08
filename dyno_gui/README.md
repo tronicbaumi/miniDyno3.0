@@ -8,8 +8,23 @@ Controls the dyno (load) machine `dyno_hurst300.X` through X2Cscope (pyx2cscope)
     python dyno_cli.py --port COM5 --elf ../dyno_hurst300.X/out/dyno_hurst300/dyno_hurst300.elf run --profile trap \
         --mode torque --low 0 --high 0.1 --rise 2 --hold-high 3 --fall 2 --hold-low 3 --repeat 5 --log run.csv
 
-`dyno_cli.py --help` / `run --help` list all options; GUI accepts the same ones. Profiles are JSON (GUI Save/Load, CLI `--save-profile`/`--profile-file`).
+GUI connection: **Settings > Connection settings** selects the COM port (or auto-detect). Auto-connect (at startup, can be
+switched off, or from the Settings menu) probes every port at 115200 / 460800 baud for a dsPIC33A X2Cscope target with
+application version `0x0800` (`X2C_APP_VERSION`). Other boards with the same two values are not distinguished.
+
+`dyno_cli.py --help` / `run --help` list all options; GUI accepts the same ones. Profiles are JSON (GUI File menu, CLI `--save-profile`/`--profile-file`).
 CLI exit code: 0 ok, 1 error, 2 fault.
+
+## Controller auto tuning (Settings > Auto-tune controllers)
+Tunes the d / q current PIs and the speed PI on the hardware: each trial writes kp / ki, applies a step, records it with the
+X2Cscope scope and scores overshoot, rise, error and noise; gains stay within 0.25x ... 3x of the present ones.
+
+* d current: step on `dyno.idTestA` (no torque; **needs firmware built from the current sources**).
+* q current: torque pulses; the free shaft spins up briefly (speed limited to 1500 rpm).
+* speed: steps from 600 rpm.
+
+The DUT must be unpowered and free to turn. The tuned gains are written only on "Apply", to RAM: they are lost at reset.
+To keep them, copy the shown `#define` lines into `mcf/mcf_config_m1.h`, rebuild and flash.
 
 ## Profiles
 | kind | meaning |
