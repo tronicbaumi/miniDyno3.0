@@ -267,6 +267,9 @@ class HilBackend:
         w("dyno.target", 0 if speed else 1)
         w("dyno.level", SPEED_BASE_RPM if speed else 0.0)
         w("dyno.speedLimitRpm", 2000.0 if speed else 1500.0)
+        w("dyno.activeRpm", 0.0)                                        # no activation gate: the free shaft is driven
+        w("dyno.activeRampS", 0.0)                                      # steps, not ramps
+        w("cmd.speedRampRpmps", 0.0)                                    # no speed ramp left from motor operation
         w("dyno.fault", 0)
         self._beat()
         w("dyno.hbTimeoutMs", self.HB_TIMEOUT_MS)

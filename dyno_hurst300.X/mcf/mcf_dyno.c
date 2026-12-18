@@ -1,11 +1,9 @@
 /**
  * mcf_dyno.c -- dynamometer profile engine (see mcf_dyno.h for the conventions)
  */
-#include <math.h>
 #include "mcf_motor.h"
 
 #define DYNO_DT   0.001f          /* MCF_DynoTick period [s] */
-#define DYNO_TWO_PI 6.2831853f
 
 static inline float fabsf_(float x) { return __builtin_fabsf(x); }
 static inline float clampf_(float x, float lo, float hi) { return (x < lo) ? lo : ((x > hi) ? hi : x); }
@@ -28,6 +26,63 @@ void MCF_DynoInit(MCF_MOTOR *m)
     d->speedLimitRpm = m->cfg->speedMaxRpm;
     d->x.invBlend    = 1.0f / d->blendRpm;
     d->angleDirty    = 1u;
+    d->activeRpm     = 0.0f;                 /* no activation gate unless the host sets one */
+    d->activeRampS   = 1.0f;
+    d->drive         = 0u;
+    d->noLoadRpm     = 0.0f;
+}
+
+/* the profile runs in torque control (load models always, CONST / TRAP per dyno.target) */
+static bool DynoTorqueMode(const MCF_DYNO *d)
+{
+    return (d->profile == MCF_DYNO_P_FAN) || (d->profile == MCF_DYNO_P_CONSTLOAD) || (d->profile == MCF_DYNO_P_ANGLE)
+        || (d->profile == MCF_DYNO_P_CURVE) || (d->target != 0u);
+}
+
+/* ---- 1 ms, remote mode: activation gate (see MCF_DYNO_GATE) and the activation ramp; returns: the motor may run ---- */
+bool MCF_DynoGate(MCF_MOTOR *m)
+{
+    MCF_DYNO *d = &m->dyno;
+    const bool started = (d->enable != 0u) && (d->run != 0u) && (m->cmd.runRemote != 0u);
+    if (!started)
+    {
+        d->gate = MCF_DYNO_GATE_OFF;
+        d->x.gateMs = 0u;
+        d->x.rampT = 0.0f;
+        d->rampFrac = 0.0f;
+        /* plain motor operation (engine off): cmd.runRemote alone decides.  An enabled profile that does not run
+         * never energises the machine - whatever order the host writes enable / runRemote / run in at START / STOP */
+        return (d->enable == 0u);
+    }
+#if MCF_QEI_BUILD
+    const float rpm = fabsf_(m->qei.rpm);              /* measured also while the transistors are off */
+#else
+    const float rpm = fabsf_(m->ctl.omegaEst * m->cfg->rpmPerRadEl);
+#endif
+    if (!DynoTorqueMode(d) || (d->activeRpm <= 0.0f))
+    {
+        if (d->gate != MCF_DYNO_GATE_ACTIVE) { d->gate = MCF_DYNO_GATE_ACTIVE; d->x.rampT = 0.0f; }   /* START activates */
+        d->x.gateMs = 0u;
+    }
+    else if (d->gate != MCF_DYNO_GATE_ACTIVE)          /* waiting for the DUT */
+    {
+        d->gate = MCF_DYNO_GATE_WAIT;
+        if (rpm < d->activeRpm)                          d->x.gateMs = 0u;
+        else if (++d->x.gateMs >= MCF_DYNO_GATE_ON_MS) { d->gate = MCF_DYNO_GATE_ACTIVE; d->x.gateMs = 0u; d->x.rampT = 0.0f; }
+    }
+    else                                               /* active: off again when the DUT slows down */
+    {
+        if (rpm >= MCF_DYNO_GATE_OFF_RATIO * d->activeRpm) d->x.gateMs = 0u;
+        else if (++d->x.gateMs >= MCF_DYNO_GATE_OFF_MS)  { d->gate = MCF_DYNO_GATE_WAIT; d->x.gateMs = 0u; }
+    }
+    if (d->gate == MCF_DYNO_GATE_ACTIVE)
+    {
+        if (d->x.rampT < 1.0e6f) d->x.rampT += DYNO_DT;
+        d->rampFrac = (d->activeRampS > 0.0f) ? clampf_(d->x.rampT / d->activeRampS, 0.0f, 1.0f) : 1.0f;
+        return true;
+    }
+    d->rampFrac = 0.0f;
+    return false;
 }
 
 /* ---- trapezoid: delay at low, then rise, high, fall, low (repeat) ---- */
@@ -50,7 +105,9 @@ static float TrapStep(MCF_DYNO *d)
     {
         const float len = PhaseLen(d, d->phase);
         if (d->x.phaseT < len) break;
-        d->x.phaseT -= len;
+        /* normally the fraction of the last tick is carried over; a time shortened live below the time already spent
+         * in the phase ends the phase now and the next one starts from its beginning (no phase / ramp is skipped) */
+        d->x.phaseT = ((d->x.phaseT - len) > DYNO_DT) ? 0.0f : (d->x.phaseT - len);
         if (d->phase < 4u)
         {
             d->phase++;
@@ -72,29 +129,24 @@ static float TrapStep(MCF_DYNO *d)
     }
 }
 
-/* ---- angle load table: 16 entries per tick while angleDirty ---- */
-static void AngleTableStep(MCF_MOTOR *m)
+/* ---- angle load table: the host writes angTbl (a CSV profile resampled to MCF_DYNO_ANGLE_N points) and sets
+ * angleDirty; the table in use is replaced here in one tick, clamped to +-loadMaxNm (NaN -> 0).  The control cycle
+ * holds its last current for this one tick (MCF_DynoFastStep, angleDirty) and never sees a half written table.
+ * Every 1 ms, also while the engine is off: the host sees angleDirty go back to 0 right away. ---- */
+void MCF_DynoAngleTable(MCF_MOTOR *m)
 {
     MCF_DYNO *d = &m->dyno;
 #if MCF_QEI_BUILD
     if (m->qei.cpr != 0u) d->x.angScale = (float)MCF_DYNO_ANGLE_N / (float)m->qei.cpr;
 #endif
     if (d->angleDirty == 0u) return;
-    uint16_t i = d->x.idx;
-    const uint16_t end = (uint16_t)(i + 16u);
-    const float off = d->angOffDeg * (DYNO_TWO_PI / 360.0f);
-    const float amp[MCF_DYNO_HARM] = { d->amp1, d->amp2, d->amp3 };
-    const float ph[MCF_DYNO_HARM]  = { d->ph1,  d->ph2,  d->ph3 };
-    for (; i < end; i++)
+    const float lim = fabsf_(d->loadMaxNm);
+    for (uint16_t i = 0u; i < MCF_DYNO_ANGLE_N; i++)
     {
-        const float a = (float)i * (DYNO_TWO_PI / (float)MCF_DYNO_ANGLE_N) + off;
-        float v = d->t0;
-        for (uint16_t h = 0u; h < MCF_DYNO_HARM; h++)
-            v += amp[h] * sinf((float)(h + 1u) * a + ph[h]);
-        d->x.tbl[i] = clampf_(v, -d->loadMaxNm, d->loadMaxNm);
+        const float v = d->angTbl[i];
+        d->x.tbl[i] = (v == v) ? clampf_(v, -lim, lim) : 0.0f;
     }
-    if (end >= MCF_DYNO_ANGLE_N) { d->x.idx = 0u; d->angleDirty = 0u; }
-    else                         { d->x.idx = end; }
+    d->angleDirty = 0u;
 }
 
 /* ---- every control cycle: angle dependent load from the table ---- */
@@ -110,7 +162,8 @@ float MCF_DynoFastStep(MCF_MOTOR *m, float iqNow)
     const float load = d->x.tbl[i] + fr * (d->x.tbl[j] - d->x.tbl[i]);
     const float rpm  = m->ctl.omegaEst * m->cfg->rpmPerRadEl;
     const float s    = clampf_(rpm * d->x.invBlend, -1.0f, 1.0f);
-    const float T    = MCF_DynoSpeedFade(d, -s * load, rpm);
+    const float drv  = (d->drive != 0u) ? load : (-s * load);                /* drive torque, or a load against the rotation */
+    const float T    = MCF_DynoSpeedFade(d, drv * d->rampFrac, rpm);        /* activation ramp */
     d->x.loadNow = load;
     m->ctl.torqueCmdNm = T;
     return T / m->cfg->torqueFlux;
@@ -120,13 +173,11 @@ float MCF_DynoFastStep(MCF_MOTOR *m, float iqNow)
 #endif
 }
 
-/* ---- 1 ms: profile -> references, heartbeat ---- */
-void MCF_DynoTick(MCF_MOTOR *m)
+/* ---- 1 ms, remote mode (dyno profiles and plain motor operation): host heartbeat ---- */
+void MCF_DynoHeartbeat(MCF_MOTOR *m)
 {
     MCF_DYNO *d = &m->dyno;
-    const MCF_MOTOR_CFG *c = m->cfg;
-
-    /* heartbeat: the host must change dyno.hb within hbTimeoutMs, else the motor is stopped (coasts) */
+    /* the host must change dyno.hb within hbTimeoutMs, else the motor is stopped (coasts) */
     if (d->hbTimeoutMs == 0u)
     {
         d->x.hbPrev = d->hb;
@@ -146,26 +197,38 @@ void MCF_DynoTick(MCF_MOTOR *m)
         m->cmd.runRemote = 0u;
         d->run = 0u;
     }
+}
+
+/* ---- 1 ms: profile -> references ---- */
+void MCF_DynoTick(MCF_MOTOR *m)
+{
+    MCF_DYNO *d = &m->dyno;
+    const MCF_MOTOR_CFG *c = m->cfg;
 
     if (d->blendRpm < 1.0f) d->blendRpm = 1.0f;
     d->x.invBlend = 1.0f / d->blendRpm;
-    AngleTableStep(m);
 
     if (d->run == 0u)                              /* idle: reference 0, profile restarts at the next run */
     {
         d->idTestA = 0.0f;                         /* a stop or heartbeat loss also removes the test current */
         d->phase = 0u;  d->cycles = 0u;  d->x.phaseT = 0.0f;  d->x.ms = 0u;  d->tProfile = 0.0f;
     }
-    else
+    else if (d->gate == MCF_DYNO_GATE_ACTIVE)      /* the profile time is held while the activation gate waits */
     {
         d->x.ms++;
         d->tProfile = (float)d->x.ms * 0.001f;
     }
+    const bool active = (d->gate == MCF_DYNO_GATE_ACTIVE);
 
+#if MCF_QEI_BUILD
+    const float rpm = m->qei.rpm;                  /* valid also while the transistors are off */
+    (void)c;
+#else
     const float rpm = m->ctl.omegaEst * c->rpmPerRadEl;
+#endif
     const float s   = clampf_(rpm * d->x.invBlend, -1.0f, 1.0f);   /* soft sign of the rotation */
     float ref = 0.0f;
-    uint16_t torqueMode = (d->target != 0u) ? 1u : 0u;
+    const uint16_t torqueMode = DynoTorqueMode(d) ? 1u : 0u;
 
     if (d->run != 0u)
     {
@@ -176,27 +239,33 @@ void MCF_DynoTick(MCF_MOTOR *m)
             ref = d->level;
             break;
         case MCF_DYNO_P_TRAP:
-            ref = TrapStep(d);
+            ref = active ? TrapStep(d) : d->low;   /* held while waiting for the DUT */
             break;
         case MCF_DYNO_P_FAN:
-            torqueMode = 1u;
             load = clampf_(d->t0 + d->fanK * (rpm * 0.001f) * (rpm * 0.001f), -d->loadMaxNm, d->loadMaxNm);
             ref  = -s * load;
             break;
         case MCF_DYNO_P_CONSTLOAD:
-            torqueMode = 1u;
             load = clampf_(d->level, -d->loadMaxNm, d->loadMaxNm);
             ref  = -s * load;
             break;
-        case MCF_DYNO_P_ANGLE:
-            torqueMode = 1u;
-            ref = -s * d->x.loadNow;               /* the control cycle (MCF_DynoFastStep) uses the table directly */
+        case MCF_DYNO_P_ANGLE:                     /* the control cycle (MCF_DynoFastStep) uses the table directly */
+            ref = (d->drive != 0u) ? d->x.loadNow : (-s * d->x.loadNow);
             break;
+        case MCF_DYNO_P_CURVE:
+        {
+            /* drive characteristic: full torque at standstill, falling linearly to 0 at the no-load speed */
+            const float nDir = (d->level >= 0.0f) ? rpm : -rpm;          /* speed in the direction of the torque */
+            const float frac = (d->noLoadRpm > 0.0f) ? clampf_(1.0f - nDir / d->noLoadRpm, 0.0f, 1.0f) : 1.0f;
+            ref = d->level * frac;
+            break;
+        }
         default:
             break;
         }
     }
 
+    if (torqueMode != 0u) ref *= d->rampFrac;      /* activation ramp (0 while the gate waits) */
     d->refOut = ref;
     m->cmd.mode = torqueMode;
     if (torqueMode != 0u)

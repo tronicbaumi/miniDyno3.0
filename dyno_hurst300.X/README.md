@@ -23,9 +23,9 @@ configuration per motor, one hardware binding and one ADC interrupt per motor.
 |---|---|
 | boot loader | `bootloader.X` of the repository: MDFU boot loader (Microchip dsPIC bootloader MDFU, single image, CRC-32Q), UART1 460800 baud on the pins of X2Cscope (RC10 TX / RC11 RX). Flash 0x800000 - 0x805FFF |
 | application | flash 0x806000 - 0x81FFFF (`p33AK512MC510.gld`: header at 0x806000, interrupt vector table at 0x806080 by `--ivt=0x806080`; `mdfu/`) |
-| entering the boot loader | `mcf.sys.bootRequest = 0xB007` over X2Cscope (the MC tuner GUI does this) - honoured when no motor runs, the device resets into the boot loader (LED1 on); also automatically when no valid application is present |
-| update | the GUI or `pymdfu update`, see step 2; the boot loader verifies the CRC and starts the application |
-| first installation | program the unified hex (boot loader + this application) once with a programmer: GUI tab *Boot loader* or `python boot_image.py` + ipecmd (`MC_tuner/README.md`) |
+| entering the boot loader | over X2Cscope, honoured when no motor runs (`MCF_MainLoop`), the device resets into the boot loader (LED1 on): the boot entry key `MDFU_BOOT_ENTRY_KEY` (0x5AC3F013) written to its fixed address `MDFU_BOOT_ENTRY_KEY_ADDRESS` (0x4000, shared with the boot loader - the same in every build, no ELF needed; cleared at every start of the application), or `mcf.sys.bootRequest = 0xB007` (needs the ELF of the running build); also automatically when no valid application is present |
+| update | `dyno_gui` *File > Firmware update*, `dyno_cli.py --port COMx update`, or `pymdfu update`, see step 2; the boot loader verifies the CRC and starts the application |
+| first installation | program the unified hex (boot loader + this application) once with a programmer: `dyno_gui` *Settings > Program boot loader (MPLAB IPE)*, MC tuner GUI tab *Boot loader*, or `python boot_image.py` + ipecmd (`MC_tuner/README.md`) |
 | configuration bits | `mcc_generated_files/system/src/config_bits.c` is identical to the boot loader's: flash protection regions (PR0 boot loader, PR1 application) and the watchdog |
 
 ## Structure
@@ -71,7 +71,7 @@ configuration per motor, one hardware binding and one ADC interrupt per motor.
 | Run: speed-PI current limit | 4.53 | A | `MCF_IQ_MAX` |
 | Run: |idq| fault (10 ms) | 5.44 | A | `MCF_FAULT_I_MAG` |
 | Encoder: commutation + speed loop, closed loop from standstill | 1 |  | `MCF_QEI_ENABLE` |
-| Encoder: counts per revolution (4 x lines) | 4096 |  | `MCF_QEI_CPR` |
+| Encoder: counts per revolution (4 x lines) | 1000 |  | `MCF_QEI_CPR` |
 | Encoder: counting direction (rising electrical angle) | +1 |  | `MCF_QEI_DIR` |
 | Encoder: A / B swapped | 0 |  | `MCF_QEI_SWAP_AB` |
 | Encoder: angle offset | 0.00000 | rad el | `MCF_QEI_OFFSET` |
@@ -127,7 +127,7 @@ pElec - pCu - pMech is the remainder of iron loss and model errors.
   (`mcf.motor[k].ctl.piD/piQ/piW.kp/ki`) and can be changed live.
 * sin/cos by a degree-11 polynomial instead of the libm calls (angles are always wrapped to +-pi, error < 2e-7)
 * cogging compensation per motor (`mcf.motor[k].cog`, table `MCF_COG_TABLE`): harmonic torque-current feedforward, 0 = off with `.cog.gain`
-* X2Cscope is active (UART1, 115200 baud); all state is in the global `mcf` structure
+* X2Cscope is active (UART1, 460800 baud, same as the boot loader); all state is in the global `mcf` structure
 * unused MCAF sources are not part of the project
 * **initial position detection + high-frequency injection start** (compiled in when a motor has `MCF_HFI_ENABLE` = 1, see the HFI tab of the MC tuner):
   the motor starts from standstill with 12 + 16 voltage pulses (rotor axis, magnet polarity) and a high-frequency voltage
@@ -153,17 +153,48 @@ pElec - pCu - pMech is the remainder of iron loss and model errors.
 * **Quadrature encoder** (compiled in when a motor has `MCF_QEI_ENABLE` = 1: rotor position selection *Encoder (QEI)*
   in the MC tuner, with the counting direction of its encoder tab calibration): commutation and speed loop on the encoder
   angle `dir * (pos - zero) / cpr * 2 pi * pole pairs + offset`, **closed loop from standstill** - no I-f startup, no
-  minimum speed. An incremental encoder does not know the angle at power-up: the **first start after power-up** aligns
-  the rotor with `MCF_QEI_ALIGN_I` at 90 deg el and then 0 deg el (`MCF_QEI_ALIGN_TIME` each, the rotor moves at most
-  half an electrical revolution); the second step must move it by about cpr / (4 pole pairs) counts in the calibrated
-  direction, otherwise the fault `MCF_FLT_QEI` (0x0200) is set before any closed loop. Every later start (the decoder
-  keeps counting while stopped / coasting) goes STOPPED -> RUNNING directly. Test variables `mcf.motor[k].qei.*`
-  (every control cycle, also while stopped): `pos`, `zero`, `zeroOk`, `state`, `active`, `error`, `alignMove`,
-  `ratio`, `theta`, `omega`, `rpm`, `posDeg` (multi-turn), `errEst` (estimator minus encoder angle); writable while
-  stopped: `enable`, `cpr`, `dir`, `swapAB`, `offset`, `speedCycles`, `speedFilt`, `alignI`, `realign` (1 = align
-  again at the next start). Test without an encoder: `qei.simRpm` != 0 (while stopped) replaces the decoder by a
-  virtual encoder (`simTheta`, `errSim`). No count for 0.5 s while the speed loop asks for half the current limit or
-  more: `MCF_FLT_QEI` (`error` 6), the next start aligns again.
+  minimum speed. An incremental encoder does not know the angle at power-up, so it is **aligned and checked right after
+  power-up** (`qei.autoAlign` = 1, as soon as the bus voltage is there - **the motor moves without a command**; also
+  after a cleared encoder fault and on `qei.realign` = 1; with `autoAlign` = 0 at the first start), about 3 s:
+  1. `MCF_QEI_ALIGN_I` (3 A) at 90 deg el, then at 0 deg el (`MCF_QEI_ALIGN_TIME` each): the rotor must move, in the
+     calibrated direction (`alignMove`);
+  2. the field turns **one mechanical revolution forward** at `qei.sweepRpm` (60 rpm): the counts moved (`cprMeas`) must
+     be `cpr` within +-5 %, the encoder angle must follow the field (`sweepErrMax` < 0.8 rad el);
+  3. and one revolution back: the count must return within 45 deg el (`backErr`, lost counts / noise);
+  4. the rotor is held at electrical zero and the **QEI count POS1CNT is reset to 0** (`zero` = 0, `zeroOk` = 1).
+
+  A failed check sets `MCF_FLT_QEI` (0x0200) before any closed loop, `qei.error` tells which (3 no movement,
+  4 direction, 5 counts/rev mismatch - `cprMeas` is the measured value, 7 lost counts, 8 angle tracking). Every start
+  after that (the decoder keeps counting while stopped / coasting) goes STOPPED -> RUNNING directly; a start during the
+  automatic alignment continues into RUNNING when it is done. Test variables `mcf.motor[k].qei.*` (every control
+  cycle, also while stopped): `pos`, `zero`, `zeroOk`, `state`, `active`, `error`, `alignMove`, `ratio`, `cprMeas`,
+  `backErr`, `sweepErrMax`, `alignCount`, `theta`, `omega`, `rpm`, `posDeg` (multi-turn), `errEst` (estimator minus
+  encoder angle); writable while stopped: `enable`, `cpr`, `dir`, `swapAB`, `offset`, `speedCycles`, `speedFilt`,
+  `alignI`, `autoAlign`, `sweepRpm`, `realign` (1 = forget the zero and align again). Test without an encoder:
+  `qei.simRpm` != 0 (while stopped) replaces the decoder by a virtual encoder (`simTheta`, `errSim`). No count for 0.5 s
+  while the speed loop asks for half the current limit or more: `MCF_FLT_QEI` (`error` 6), aligned again after Clear fault.
+  The fitted encoder is a 250-line type: **1000 counts/rev** (measured by the sweep, 2026-12-09).
+* **Motor operation over X2Cscope** (`cmd.remote` = 1, `dyno.enable` = 0): `cmd.mode` 0 = speed control
+  (`cmd.speedRefRpmRemote`, ramped at `cmd.speedRampRpmps` [rpm/s] from 0 at the start, 0 = the motor's acceleration
+  limit), 1 = torque control (`cmd.torqueRefNm`, slew `cmd.torqueSlewNmps`, fades out above `dyno.speedLimitRpm`).
+  The host heartbeat (`dyno.hb` / `dyno.hbTimeoutMs`) is supervised in remote mode also without the profile engine.
+* **Dyno activation gate** (`mcf_dyno.c` `MCF_DynoGate`, torque-control profiles): after the start (`dyno.run` = 1) the
+  machine stays with **all six transistors off** (`pwmOff`, not the bootstrap pulses) while |speed| < `dyno.activeRpm`
+  (`dyno.gate` = 1, WAIT; the encoder measures the speed, the profile time is held). Above it for 20 ms the machine is
+  energised (`dyno.gate` = 2, ACTIVE) and the torque reference ramps from 0 over `dyno.activeRampS` (default 1 s,
+  `dyno.rampFrac`) - also when the shaft already turns at the start. Below 80 % of `activeRpm` for 200 ms: off again at
+  once (no coast tracking / coast time). `activeRpm` = 0 or a speed profile: active right at the start (the ramp still
+  applies to torque). Starting on a turning shaft presets the q voltage with the back EMF (omega * flux), so the first
+  cycles do not short the windings.
+* **Motor operation with the profile engine**: `dyno.drive` = 1 makes the angle profile a drive torque (machine torque =
+  +table value instead of -sign(speed) * load); profile `MCF_DYNO_P_CURVE` (6) is a drive torque-speed curve
+  `T = dyno.level * (1 - n / dyno.noLoadRpm)` (n in the direction of `level`, T between 0 and `level`). The host sets
+  `dyno.activeRpm` = 0 for these (no gate); the torque fades out above `dyno.speedLimitRpm`.
+  At 24 V the speed is voltage-limited to about 2800 rpm (no field weakening).
+* **Angle dependent load** (`MCF_DYNO_P_ANGLE`, 5): the load over the mechanical angle is a table `dyno.angTbl[128]` [Nm]
+  at `i * 360 / 128` deg (encoder count `i * cpr / 128`, 0 = electrical zero of the alignment), linearly interpolated in
+  every control cycle. The host writes it (a CSV profile resampled, `dyno_gui`), then `dyno.angleDirty` = 1: the table
+  in use is replaced in one 1 ms tick, clamped to +-`dyno.loadMaxNm` - also while the profile runs.
 
 ## Safety
 

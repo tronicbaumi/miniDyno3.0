@@ -109,8 +109,8 @@ void UART1_Initialize(void)
     U1CON = 0x8000000UL;
     // TXCIF ; RXFOIF ; RXBKIF ; CERIF ; ABDOVIF ; TXCIE ; RXFOIE ; RXBKIE ; FERIE ; CERIE ; ABDOVIE ; PERIE ; TXMTIE ; STPMD ; TXWRE ; RXWM ; TXWM ; 
     U1STAT = 0x2E0080UL;
-    // BaudRate 115160.32; Frequency 99843994 Hz; BRG 867; 
-    U1BRG = 0x363UL;
+    // BaudRate 460110.57; Frequency 99843994 Hz; BRG 217; 
+    U1BRG = 0xD9UL;
     
     U1CONbits.ON = 1;   // enabling UART ON bit
     U1CONbits.TXEN = 1;

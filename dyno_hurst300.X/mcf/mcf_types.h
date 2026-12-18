@@ -114,16 +114,20 @@ enum
     MCF_QEI_ERR_NO_INPUT,        /* the hardware binding of this motor has no encoder                            */
     MCF_QEI_ERR_NO_MOVE,         /* alignment: the count did not change (no encoder signal, wiring, supply, switch) */
     MCF_QEI_ERR_DIRECTION,       /* alignment: the encoder counts the other way than calibrated (dir, swapAB)     */
-    MCF_QEI_ERR_RATIO,           /* alignment: counts per 90 deg el far from cpr / (4 pole pairs)                 */
-    MCF_QEI_ERR_STUCK            /* torque >= half the limit but no count for 0.5 s (encoder lost, rotor blocked)  */
+    MCF_QEI_ERR_RATIO,           /* alignment sweep: counts per mechanical revolution (qei.cprMeas) not qei.cpr    */
+    MCF_QEI_ERR_STUCK,           /* torque >= half the limit but no count for 0.5 s (encoder lost, rotor blocked)  */
+    MCF_QEI_ERR_LOST,            /* alignment sweep: the count did not return after one revolution back (lost counts, noise) */
+    MCF_QEI_ERR_TRACK            /* alignment sweep: encoder angle too far from the field angle (noise, skipped counts) */
 };
 
 typedef enum
 {
-    MCF_QEI_OFF = 0,             /* not driving the motor (monitor only)                       */
-    MCF_QEI_ALIGN90,             /* first start after power-up: d current at 90 deg el          */
-    MCF_QEI_ALIGN0,              /* ... then at 0 deg el: the count there is the electrical zero */
-    MCF_QEI_RUN                  /* commutation and speed loop on the encoder                   */
+    MCF_QEI_OFF = 0,             /* not driving the motor (monitor only)                                        */
+    MCF_QEI_ALIGN90,             /* alignment: d current at 90 deg el                                           */
+    MCF_QEI_ALIGN0,              /* ... then at 0 deg el (rough check: moves, in the calibrated direction)       */
+    MCF_QEI_RUN,                 /* commutation and speed loop on the encoder                                    */
+    MCF_QEI_SWEEP_FWD,           /* ... the field turns one mechanical revolution forward: counts per revolution */
+    MCF_QEI_SWEEP_BACK           /* ... and back to 0 deg el: no lost counts; then count reset to 0 (zero = 0)   */
 } MCF_QEI_STATE;
 
 /* Hall sensors (rotor angle from the three Hall lines) */

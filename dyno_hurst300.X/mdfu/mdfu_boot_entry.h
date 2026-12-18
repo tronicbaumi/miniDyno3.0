@@ -35,6 +35,8 @@ Copyright (c) [2012-2024] Microchip Technology Inc.
 #ifndef MDFU_BOOT_ENTRY_H
 #define MDFU_BOOT_ENTRY_H
 
+#include <stdbool.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -44,6 +46,18 @@ extern "C" {
             device thus entering boot load mode.
  */
 void MDFU_BootEntry(void);
+
+/**
+  @brief    true when the boot entry key (MDFU_BOOT_ENTRY_KEY at the fixed address MDFU_BOOT_ENTRY_KEY_ADDRESS, shared
+            with the boot loader) holds the key: a host wrote it over X2Cscope to request a firmware update.  The address
+            is the same in every build, so the host needs no ELF file of the running firmware for it.
+ */
+bool MDFU_BootEntryKeySet(void);
+
+/**
+  @brief    clears the boot entry key (start of the application, request not honoured)
+ */
+void MDFU_BootEntryKeyClear(void);
 
 #ifdef __cplusplus
 }

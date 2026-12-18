@@ -147,6 +147,7 @@ void MCF_TickStep(void)
 /* ------------------------------------------------------------------ */
 void MCF_Init(void)
 {
+    MDFU_BootEntryKeyClear();             /* the application runs: no update request left from before the reset */
     MCAF_DelayMilliseconds(MCF_POWER_ON_DELAY_MS);
 
     memset((void *)&mcf, 0, sizeof(mcf));
@@ -176,7 +177,11 @@ void MCF_MainLoop(void)
     HAL_WATCHDOG_Timer_Clear();
     mcf.sys.mainCount++;
 
-    if (mcf.sys.bootRequest != 0u)
+    /* firmware update request, two ways: mcf.sys.bootRequest = MCF_BOOT_REQUEST_KEY (needs the ELF of this build), or
+     * the boot entry key written by the host straight to its fixed address MDFU_BOOT_ENTRY_KEY_ADDRESS (the same in
+     * every build and in the boot loader: dyno_gui finds it without the ELF of the running firmware) */
+    const bool keyRequest = MDFU_BootEntryKeySet();
+    if ((mcf.sys.bootRequest != 0u) || keyRequest)
     {
         bool idle = true;
         for (uint16_t k = 0u; k < MCF_NUM_MOTORS; k++)
@@ -184,8 +189,9 @@ void MCF_MainLoop(void)
             const MCF_STATE s = mcf.motor[k].sys.state;
             idle &= (s == MCF_ST_INIT) || (s == MCF_ST_STOPPED) || (s == MCF_ST_FAULT);
         }
-        if ((mcf.sys.bootRequest == MCF_BOOT_REQUEST_KEY) && idle)
+        if (((mcf.sys.bootRequest == MCF_BOOT_REQUEST_KEY) || keyRequest) && idle)
             MDFU_BootEntry();             /* sets the boot entry key and resets: does not return */
         mcf.sys.bootRequest = 0u;         /* wrong key or a motor is not idle: request dropped */
+        MDFU_BootEntryKeyClear();
     }
 }

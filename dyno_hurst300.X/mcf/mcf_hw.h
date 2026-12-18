@@ -52,6 +52,7 @@
  *   qeiCount          position count of this motor's quadrature encoder decoder, 0 ... cpr - 1 (NULL: no encoder)
  *   qeiSetup          program the decoder: modulo range cpr (counts per mechanical revolution), A / B swapped,
  *                     count reset to 0 and the module on (called at power-up and after a change while stopped)
+ *   qeiZero           reset the decoder's position count to 0 (end of the alignment: rotor held at electrical zero)
  *   init              peripheral set-up of this inverter (called once from MCF_Init, interrupts still off)
  *   start             start PWM / ADC trigger chain and enable this motor's interrupt (called once, last)
  */
@@ -82,6 +83,7 @@ typedef struct
     uint32_t (*hallPort)(void);
     uint32_t (*qeiCount)(void);
     void     (*qeiSetup)(uint32_t cpr, bool swapAB);
+    void     (*qeiZero)(void);
     void     (*init)(void);
     void     (*start)(void);
 } MCF_MOTOR_HW;

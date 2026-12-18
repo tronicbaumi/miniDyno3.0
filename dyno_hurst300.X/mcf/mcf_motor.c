@@ -78,6 +78,13 @@ static inline float wrapPi(float x)
     return x;
 }
 
+/* wrap any angle (several turns) into [-pi, pi] - wrapPi only removes one turn */
+static inline float wrapPiAny(float x)
+{
+    x -= MCF_K_TWO_PI * (float)(int32_t)(x * (1.0f / MCF_K_TWO_PI));   /* now in (-2 pi, 2 pi) */
+    return wrapPi(x);
+}
+
 static inline float sqrtPos(float x)
 {
     return (x > 0.0f) ? __builtin_sqrtf(x) : 0.0f;
@@ -1257,9 +1264,14 @@ static bool HallCanStart(MCF_MOTOR *m)
 /* Quadrature encoder: rotor angle and speed from the decoder count     */
 /* ------------------------------------------------------------------ */
 #define QEI_STUCK_TIME   0.5f       /* [s] torque >= half the limit and not one count this long: MCF_FLT_QEI   */
-#define QEI_MOVE_MIN     0.25f      /* alignment: at least this part of the expected movement, else NO_MOVE    */
-#define QEI_RATIO_MIN    0.5f       /* alignment: accepted movement / expected                                 */
-#define QEI_RATIO_MAX    1.5f
+#define QEI_MOVE_MIN     0.05f      /* alignment 90 -> 0 deg el: at least this part of cpr / (4 pp), else NO_MOVE
+                                       (low: a wrong cpr setting is measured by the sweep, not refused here)     */
+#define QEI_CPR_TOL      0.05f      /* sweep: counts per revolution within cpr +-5 %, else RATIO                */
+#define QEI_LOST_MAX_EL  0.785398f  /* sweep: the count must return within 45 deg el, else LOST                 */
+#define QEI_TRACK_MAX_EL 0.8f       /* sweep: |encoder angle - field angle| at most 0.8 rad el (46 deg), else TRACK */
+#define QEI_SWEEP_RPM_DEF 60.0f     /* sweep speed [rpm mech]: one revolution forward and back in 2 s          */
+#define QEI_SWEEP_RPM_MIN 5.0f
+#define QEI_SWEEP_RPM_MAX 300.0f
 
 static void QeiLoad(MCF_MOTOR *m)
 {
@@ -1273,6 +1285,8 @@ static void QeiLoad(MCF_MOTOR *m)
     q->speedCycles = c->qeiSpeedCycles;
     q->speedFilt   = c->qeiSpeedFilt;
     q->alignI      = c->qeiAlignI;
+    q->autoAlign   = 1u;
+    q->sweepRpm    = QEI_SWEEP_RPM_DEF;
 }
 
 static inline uint16_t QeiPolePairs(const MCF_MOTOR *m)
@@ -1338,6 +1352,7 @@ static void QeiTrack(MCF_MOTOR *m)
         {
             q->realign = 0u;
             q->zeroOk = 0u;
+            q->x.alignPending = 1u;                    /* with autoAlign: align as soon as the motor is stopped */
         }
     }
     if ((q->x.cprApplied < 4u) || (pp == 0u))
@@ -1407,44 +1422,114 @@ static bool QeiCanStart(MCF_MOTOR *m)
     return (q->error == MCF_QEI_ERR_NONE) && (m->hw->qeiCount != 0) && (q->x.cprApplied >= 4u) && (QeiPolePairs(m) > 0u);
 }
 
-/* first start after power-up: d current at 90 deg el, then at 0 deg el; the count there is the electrical zero.  The
- * second step turns the rotor by -90 deg el: it must move by about cpr / (4 pp) counts in the calibrated direction. */
+/* end of the alignment: the rotor is held at electrical zero -> the decoder count is reset to 0 there (zero = 0) */
+static void QeiAlignFinish(MCF_MOTOR *m)
+{
+    MCF_QEI_DATA *q = &m->qei;
+    if (m->hw->qeiZero != 0) m->hw->qeiZero();
+    q->x.posLast = q->x.posPrev = 0u;
+    q->x.cnt = 0u;
+    q->x.acc = 0;
+    q->x.omegaF = 0.0f;
+    q->pos = 0u;
+    q->zero = 0u;
+    q->zeroOk = 1u;
+    q->x.alignPending = 0u;
+    q->alignCount++;
+    q->theta = QeiAngle(q, 0.0f, QeiPolePairs(m));
+    q->state = MCF_QEI_RUN;
+    m->start.complete = true;      /* STARTING -> RUNNING (run command) or -> STOPPING (alignment only), see the state machine */
+}
+
+/* alignment + encoder check (sequence: see MCF_QEI_DATA in mcf_motor.h).  The d current alignI is ramped in and held;
+ * the field angle is ctl.theta; the rotor follows it (free shaft or a light load). */
 static void QeiAlignStep(MCF_MOTOR *m)
 {
     MCF_QEI_DATA *q = &m->qei;
     const MCF_MOTOR_CFG *c = m->cfg;
+    const uint16_t pp = QeiPolePairs(m);
+    const float cpr = (float)q->x.cprApplied;
     const uint32_t ticks = (c->qeiAlignTicks > 10u) ? c->qeiAlignTicks : 10u;
     const float target = clampf(q->alignI, 0.0f, c->iqMax);
     const float step = target * 4.0f / (float)ticks;                 /* current ramp over a quarter of a step */
     m->ctl.idqRef.d += clampf(target - m->ctl.idqRef.d, -step, step);
     m->ctl.idqRef.q = 0.0f;
-    m->ctl.theta = (q->state == MCF_QEI_ALIGN90) ? MCF_K_HALF_PI : 0.0f;
-    q->theta = m->ctl.theta;
-    if (++q->x.timer < ticks) return;
-    q->x.timer = 0u;
-    if (q->state == MCF_QEI_ALIGN90)
+
+    switch (q->state)
     {
+    case MCF_QEI_ALIGN90:
+        m->ctl.theta = MCF_K_HALF_PI;
+        if (++q->x.timer < ticks) break;
+        q->x.timer = 0u;
         q->x.stuckCnt = 0u;
-        q->zero = q->pos;                               /* reference of the second step */
+        q->x.accStart = q->x.acc;                        /* reference of the second step */
         q->state = MCF_QEI_ALIGN0;
-        return;
-    }
-    const int32_t mv = QeiDelta(q, q->pos, q->zero);
-    const float expect = -(float)q->dir * (float)q->x.cprApplied / (4.0f * (float)QeiPolePairs(m));
-    q->alignMove = mv;
-    q->ratio = (float)mv / expect;
-    if (absf((float)mv) < QEI_MOVE_MIN * absf(expect)) QeiFault(m, MCF_QEI_ERR_NO_MOVE);
-    else if (q->ratio < 0.0f)                           QeiFault(m, MCF_QEI_ERR_DIRECTION);
-    else if ((q->ratio < QEI_RATIO_MIN) || (q->ratio > QEI_RATIO_MAX)) QeiFault(m, MCF_QEI_ERR_RATIO);
-    else
+        break;
+
+    case MCF_QEI_ALIGN0:
+        m->ctl.theta = 0.0f;
+        if (++q->x.timer < ticks) break;
+        q->x.timer = 0u;
+        {
+            /* -90 deg el: about -dir * cpr / (4 pp) counts; only "moves at all, right direction" here */
+            const int32_t mv = q->x.acc - q->x.accStart;
+            const float expect = -(float)q->dir * cpr / (4.0f * (float)pp);
+            q->alignMove = mv;
+            q->ratio = (float)mv / expect;
+            if (absf((float)mv) < QEI_MOVE_MIN * absf(expect)) { QeiFault(m, MCF_QEI_ERR_NO_MOVE);   return; }
+            if (q->ratio < 0.0f)                               { QeiFault(m, MCF_QEI_ERR_DIRECTION); return; }
+        }
+        q->zero = q->pos;                                 /* provisional zero: angle error during the sweep */
+        q->x.accStart = q->x.acc;
+        q->x.sweepAng = 0.0f;
+        q->sweepErrMax = 0.0f;
+        q->cprMeas = 0;
+        q->backErr = 0;
+        q->state = MCF_QEI_SWEEP_FWD;
+        break;
+
+    case MCF_QEI_SWEEP_FWD:
+    case MCF_QEI_SWEEP_BACK:
     {
-        q->zero = q->pos;                               /* electrical angle 0 */
-        q->zeroOk = 1u;
-        q->x.acc = 0;
-        q->theta = QeiAngle(q, (float)q->pos, QeiPolePairs(m));
-        q->state = MCF_QEI_RUN;
-        m->start.complete = true;                       /* STARTING -> RUNNING: speed loop on the encoder speed */
+        const bool  fwd   = (q->state == MCF_QEI_SWEEP_FWD);
+        const float revEl = MCF_K_TWO_PI * (float)pp;               /* one mechanical revolution [rad el] */
+        const float dAng  = clampf(q->sweepRpm, QEI_SWEEP_RPM_MIN, QEI_SWEEP_RPM_MAX) * c->radPerRpmEl * c->ts;
+        const float end   = fwd ? revEl : 0.0f;
+        q->x.sweepAng = fwd ? minf(q->x.sweepAng + dAng, revEl) : clampf(q->x.sweepAng - dAng, 0.0f, revEl);
+        m->ctl.theta = wrapPiAny(q->x.sweepAng);                    /* up to 2 pi polePairs: several turns */
+        {
+            const float e = absf(wrapPiAny(QeiAngle(q, (float)q->pos, pp) - q->offset - m->ctl.theta));
+            if (e > q->sweepErrMax) q->sweepErrMax = e;
+        }
+        if (q->x.sweepAng != end) break;
+        if (++q->x.timer < (fwd ? (ticks / 2u) : ticks)) break;    /* settle at the end of the sweep */
+        q->x.timer = 0u;
+        const int32_t mv = q->x.acc - q->x.accStart;
+        if (fwd)
+        {
+            q->cprMeas = (mv < 0) ? -mv : mv;
+            const float r = (float)mv * (float)q->dir / cpr;         /* 1 = cpr counts in the calibrated direction */
+            q->ratio = r;
+            if ((float)q->cprMeas < QEI_MOVE_MIN * cpr)           QeiFault(m, MCF_QEI_ERR_NO_MOVE);
+            else if (r < 0.0f)                                    QeiFault(m, MCF_QEI_ERR_DIRECTION);
+            else if ((r < 1.0f - QEI_CPR_TOL) || (r > 1.0f + QEI_CPR_TOL)) QeiFault(m, MCF_QEI_ERR_RATIO);
+            else if (q->sweepErrMax > QEI_TRACK_MAX_EL)            QeiFault(m, MCF_QEI_ERR_TRACK);
+            else q->state = MCF_QEI_SWEEP_BACK;
+        }
+        else
+        {
+            q->backErr = mv;
+            if (absf((float)mv) > cpr * QEI_LOST_MAX_EL / (MCF_K_TWO_PI * (float)pp)) QeiFault(m, MCF_QEI_ERR_LOST);
+            else if (q->sweepErrMax > QEI_TRACK_MAX_EL)                         QeiFault(m, MCF_QEI_ERR_TRACK);
+            else QeiAlignFinish(m);                       /* held at 0 deg el: count = 0 */
+        }
+        break;
     }
+
+    default:
+        break;
+    }
+    if (q->state != MCF_QEI_RUN) q->theta = m->ctl.theta;      /* monitor: the field angle while aligning */
 }
 #endif /* MCF_QEI_BUILD */
 
@@ -1566,9 +1651,15 @@ static void ActiveStep(MCF_MOTOR *m)
             if (running && (m->qei.state == MCF_QEI_RUN))
             {
                 if (m->cmd.mode != 0u)
-                    TorqueLoop(m, m->qei.omega);             /* torque mode: iq from the torque reference */
+                {
+                    TorqueLoop(m, m->qei.omega);             /* torque mode: iq from the torque reference (slew cmd.torqueSlewNmps) */
+                }
                 else
-                    VelocityLoop(m, m->qei.omega, 0.0f, 0.0f);   /* speed loop on the encoder speed from 0 rpm */
+                {
+                    /* speed loop on the encoder speed from 0 rpm; the reference ramps at cmd.speedRampRpmps */
+                    const float ramp = (m->cmd.speedRampRpmps > 0.0f) ? (m->cmd.speedRampRpmps * c->radPerRpmEl * c->velTs) : 0.0f;
+                    VelocityLoop(m, m->qei.omega, ramp, 0.0f);
+                }
             }
         }
         else
@@ -1811,6 +1902,10 @@ static void StateMachineInitStep(MCF_MOTOR *m)
         {
             m->sys.state = MCF_ST_STOPPED;
             m->sys.timer = 0u;
+#if MCF_QEI_BUILD
+            /* power-up or a cleared fault without a known encoder zero: align right away (autoAlign) */
+            if (m->qei.zeroOk == 0u) m->qei.x.alignPending = 1u;
+#endif
         }
     }
 }
@@ -1826,6 +1921,7 @@ static void ActiveStatesInit(MCF_MOTOR *m)
     sincosOf(m->ctl.theta, &m->ctl.sc);
     m->sys.stallTimer = 0u;
     m->sys.ocTimer    = 0u;
+    m->sys.pwmAllOff  = false;
     m->hw->pwmEnableMinDuty();
 }
 
@@ -1834,6 +1930,23 @@ static void ActiveStatesInit(MCF_MOTOR *m)
  * STOPPED is only reported after a further stop-coast time of free coasting. */
 static void StopBegin(MCF_MOTOR *m, bool track)
 {
+#if MCF_QEI_BUILD
+    if ((m->dyno.gate == MCF_DYNO_GATE_WAIT) && (m->qei.active != 0u) && (m->qei.state == MCF_QEI_RUN))
+    {
+        /* dyno activation gate: the DUT slowed down - all six transistors off at once, no coast tracking and no coast
+         * time (the encoder keeps the angle), so the next activation can follow right away */
+        m->hw->pwmOff();
+        m->sys.pwmAllOff     = true;
+        m->sys.coastTracking = false;
+        m->sys.timer         = 0u;
+        m->ctl.idqRef.d = m->ctl.idqRef.q = 0.0f;
+        m->ctl.piW.integ = 0.0f;
+        m->qei.active = 0u;
+        m->qei.state  = MCF_QEI_OFF;
+        m->sys.state  = MCF_ST_STOPPED;
+        return;
+    }
+#endif
     m->sys.timer         = 0u;
     m->sys.coastTracking = track;
 #if MCF_HFI_BUILD
@@ -1879,6 +1992,50 @@ static void StoppingStep(MCF_MOTOR *m)
     }
 }
 
+#if MCF_QEI_BUILD
+/* energise the motor on the encoder: closed loop right away when the zero is known, else the alignment first.
+ * alignOnly: not a run command (power-up / realign) - the motor is released again after the alignment unless a run
+ * command arrived meanwhile.  Returns false when the motor went to FAULT (no encoder / parameters). */
+static bool QeiStart(MCF_MOTOR *m, bool alignOnly)
+{
+    if (!QeiCanStart(m))                               /* no encoder / parameters: never energise the motor */
+    {
+        if (m->qei.error == MCF_QEI_ERR_NONE) m->qei.error = MCF_QEI_ERR_PARAM;
+        m->qei.x.alignPending = 0u;
+        EnterFault(m, MCF_FLT_QEI);
+        return false;
+    }
+    ActiveStatesInit(m);
+    m->qei.active = 1u;
+    m->qei.x.stuckCnt = 0u;
+    m->qei.x.timer = 0u;
+    m->start.state = MCF_SU_COMPLETE;                  /* no I-f startup */
+    if ((m->qei.zeroOk != 0u) && !alignOnly)
+    {
+        m->qei.state = MCF_QEI_RUN;
+        m->ctl.theta = m->qei.theta;
+        m->start.complete = true;
+        m->sys.state = MCF_ST_RUNNING;                 /* speed / torque loop on the encoder right away */
+        /* start on a turning shaft (dyno activation, DUT drives): the q voltage starts at the back EMF omega * flux,
+         * not at 0 - a zero voltage vector would short the windings for the first cycles (braking current spike) */
+        const float vlim = m->cfg->vlimPerVdc * m->meas.vdc;
+        m->ctl.piQ.integ = clampf(m->qei.omega / m->cfg->invFlux, -vlim, vlim);
+        m->ctl.piW.integ = 0.0f;
+        m->ctl.omegaCmd  = m->qei.omega;               /* speed control: the reference ramps from the present speed */
+    }
+    else
+    {
+        m->qei.x.alignOnly = alignOnly ? 1u : 0u;
+        m->qei.state = MCF_QEI_ALIGN90;                /* alignment + check, then RUNNING or released */
+        m->ctl.theta = MCF_K_HALF_PI;
+        m->start.complete = false;
+        m->sys.state = MCF_ST_STARTING;
+    }
+    sincosOf(m->ctl.theta, &m->ctl.sc);
+    return true;
+}
+#endif
+
 static void StateMachineStep(MCF_MOTOR *m)
 {
     switch (m->sys.state)
@@ -1888,37 +2045,32 @@ static void StateMachineStep(MCF_MOTOR *m)
         break;
 
     case MCF_ST_STOPPED:
+        /* dyno activation gate waits: all six transistors off (a DUT driving the shaft sees no braking pulses);
+         * otherwise the bootstrap pulses of the minimal-impact mode as usual */
+        if (m->dyno.gate == MCF_DYNO_GATE_WAIT)
+        {
+            if (!m->sys.pwmAllOff) { m->hw->pwmOff(); m->sys.pwmAllOff = true; }
+        }
+        else if (m->sys.pwmAllOff && !m->sys.runRequest)
+        {
+            m->hw->pwmMinimalImpact();
+            m->sys.pwmAllOff = false;
+        }
+#if MCF_QEI_BUILD
+        /* automatic alignment (power-up, cleared fault, realign): only with the bus voltage present */
+        if (!m->sys.runRequest && (m->qei.x.alignPending != 0u) && (m->qei.enable != 0u) && (m->qei.autoAlign != 0u)
+            && (m->meas.vdc > m->cfg->vdcUnder))
+        {
+            (void)QeiStart(m, true);
+            break;
+        }
+#endif
         if (m->sys.runRequest)
         {
 #if MCF_QEI_BUILD
             if (m->qei.enable != 0u)
             {
-                if (!QeiCanStart(m))                   /* no encoder / parameters: never energise the motor */
-                {
-                    if (m->qei.error == MCF_QEI_ERR_NONE) m->qei.error = MCF_QEI_ERR_PARAM;
-                    EnterFault(m, MCF_FLT_QEI);
-                    break;
-                }
-                ActiveStatesInit(m);
-                m->qei.active = 1u;
-                m->qei.x.stuckCnt = 0u;
-                m->qei.x.timer = 0u;
-                m->start.state = MCF_SU_COMPLETE;       /* no I-f startup */
-                if (m->qei.zeroOk != 0u)
-                {
-                    m->qei.state = MCF_QEI_RUN;
-                    m->ctl.theta = m->qei.theta;
-                    m->start.complete = true;
-                    m->sys.state = MCF_ST_RUNNING;      /* speed loop on the encoder speed right away */
-                }
-                else
-                {
-                    m->qei.state = MCF_QEI_ALIGN90;     /* first start since power-up: alignment, then RUNNING */
-                    m->ctl.theta = MCF_K_HALF_PI;
-                    m->start.complete = false;
-                    m->sys.state = MCF_ST_STARTING;
-                }
-                sincosOf(m->ctl.theta, &m->ctl.sc);
+                (void)QeiStart(m, false);
                 break;
             }
 #endif
@@ -1953,17 +2105,34 @@ static void StateMachineStep(MCF_MOTOR *m)
         break;
 
     case MCF_ST_STARTING:
+    {
         ActiveStep(m);
-        if (!m->sys.runRequest)
+#if MCF_QEI_BUILD
+        const bool alignOnly = (m->qei.active != 0u) && (m->qei.x.alignOnly != 0u);
+#else
+        const bool alignOnly = false;
+#endif
+        if (alignOnly && !m->start.complete)
         {
-            StopBegin(m, false);                       /* low speed, estimator not trusted yet */
+            /* automatic alignment: always completed (a few seconds), a run command meanwhile continues into RUNNING */
+        }
+        else if (!m->sys.runRequest)
+        {
+#if MCF_QEI_BUILD
+            m->qei.x.alignOnly = 0u;
+#endif
+            StopBegin(m, false);                       /* low speed / aligned only: release the rotor */
         }
         else if (m->start.complete)
         {
+#if MCF_QEI_BUILD
+            m->qei.x.alignOnly = 0u;
+#endif
             m->ctl.piW.integ = m->ctl.idqRef.q;         /* bumpless handover to velocity loop */
             m->sys.state = MCF_ST_RUNNING;
         }
         break;
+    }
 
     case MCF_ST_RUNNING:
         ActiveStep(m);
@@ -2061,8 +2230,10 @@ void MCF_MotorTick(MCF_MOTOR *m)
     else
     {
         const MCF_MOTOR_CFG *c = m->cfg;
-        if (m->dyno.enable != 0u) MCF_DynoTick(m);   /* profiles: writes mode and the references, heartbeat supervision */
-        m->sys.runRequest = (m->cmd.runRemote != 0u);
+        MCF_DynoHeartbeat(m);                        /* host heartbeat: dyno profiles and plain motor operation */
+        const bool gateOn = MCF_DynoGate(m);         /* dyno torque profile: off until the DUT turns, then ramp */
+        if (m->dyno.enable != 0u) MCF_DynoTick(m);   /* profiles: writes mode and the references */
+        m->sys.runRequest = (m->cmd.runRemote != 0u) && gateOn;
         const float r = m->cmd.speedRefRpmRemote;
         const float a = minf(absf(r), c->speedMaxRpm);   /* dyno: no minimum speed, 0 rpm is a valid reference */
         m->ctl.speedCmdRpm = (r < 0.0f) ? -a : a;
@@ -2073,6 +2244,7 @@ void MCF_MotorTick(MCF_MOTOR *m)
         const float iq  = (lim > 0.0f) ? (lim / m->cfg->torqueFlux) : m->cfg->iqMax;
         m->ctl.iqLim = minf(iq, m->cfg->iqMax);
     }
+    MCF_DynoAngleTable(m);                           /* angle load table: taken over also while the engine is off */
     MCF_DynoMonitor(m);
 }
 

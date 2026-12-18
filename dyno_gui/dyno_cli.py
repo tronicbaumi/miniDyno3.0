@@ -5,8 +5,10 @@ Examples
   python dyno_cli.py --port COM5 --elf ../dyno_hurst300.X/out/dyno_hurst300/dyno_hurst300.elf status
   python dyno_cli.py --sim run --profile trap --mode torque --low 0 --high 0.1 --rise 2 --hold-high 3 --fall 2 --hold-low 3 --repeat 3 --log t.csv
   python dyno_cli.py --port COM5 --elf x.elf run --profile fan --fan-k 0.01 --duration 60
+  python dyno_cli.py --port COM5 --elf x.elf run --profile angle --angle-csv angle_load_example.csv --angle-profile hard
   python dyno_cli.py --port COM5 --elf x.elf run --profile-file my_profile.json
   python dyno_cli.py --port COM5 --elf x.elf stop
+  python dyno_cli.py --port COM5 update                 (new firmware: dyno_hurst300.X/out/.../dyno_hurst300.bin)
 
 Exit code: 0 finished / stopped by user, 1 error, 2 drive or dyno fault.
 Torque sign: machine torque, + accelerates in the positive direction.  Loads (fan, constload, angle) always oppose the rotation.
@@ -14,24 +16,21 @@ DUT torque / power in the output = minus the dyno machine's.
 """
 import argparse
 import json
+import os
 import sys
 import time
 
-from dyno_core import PROFILE_IDS, CsvLog, Profile, open_link
+import dyno_boot
+from dyno_core import PROFILE_IDS, CsvLog, Limits, Profile, load_angle_csv, open_link
 
-
-def _floats(s: str, n: int):
-    v = [float(x) for x in s.split(",")]
-    if len(v) > n:
-        raise argparse.ArgumentTypeError(f"at most {n} values")
-    return v + [0.0] * (n - len(v))
+DEFAULT_LIMITS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "limits.json")
 
 
 def add_connection_args(ap: argparse.ArgumentParser) -> None:
     g = ap.add_argument_group("connection")
     g.add_argument("--port", help="serial port of X2Cscope (UART1), e.g. COM5")
     g.add_argument("--elf", help="ELF file of the firmware (symbols)")
-    g.add_argument("--baud", type=int, default=115200, help="baud rate (default 115200: check uart1.c / bootloader)")
+    g.add_argument("--baud", type=int, default=460800, help="baud rate (default 460800: firmware uart1.c and boot loader)")
     g.add_argument("--motor", type=int, default=0, help="motor index (mcf.motor[k])")
     g.add_argument("--sim", action="store_true", help="no hardware: built-in simulator")
 
@@ -51,27 +50,56 @@ def add_profile_args(ap: argparse.ArgumentParser) -> None:
     g.add_argument("--fall", type=float, dest="t_fall", help="trap: falling ramp time [s]")
     g.add_argument("--hold-low", type=float, dest="t_low", help="trap: time at 'low' [s]")
     g.add_argument("--repeat", type=int, help="trap: number of cycles, 0 = forever")
-    g.add_argument("--t0", type=float, help="fan / angle: constant load part [Nm]")
+    g.add_argument("--t0", type=float, help="fan: constant load part [Nm]")
     g.add_argument("--fan-k", type=float, dest="fan_k", help="fan: load at 1000 rpm [Nm]")
-    g.add_argument("--amp", type=lambda s: _floats(s, 3), help="angle: harmonic amplitudes a1,a2,a3 [Nm]")
-    g.add_argument("--phase", type=lambda s: _floats(s, 3), dest="ph", help="angle: phases p1,p2,p3 [rad]")
-    g.add_argument("--angle-offset", type=float, dest="angle_offset_deg", help="angle: offset [deg]")
+    g.add_argument("--angle-csv", dest="angle_csv", help="angle: CSV file with the load [Nm] over the mechanical angle [deg]")
+    g.add_argument("--angle-profile", dest="angle_profile",
+                   help="angle: profile (column) of the CSV file; may be left out when the file has only one")
     g.add_argument("--blend-rpm", type=float, dest="blend_rpm", help="load models: sign of the speed fades in over +-this [rpm]")
     g.add_argument("--load-max", type=float, dest="load_max_nm", help="load models: |load| limit [Nm]")
     g.add_argument("--torque-limit", type=float, dest="torque_limit_nm", help="torque limit, both modes [Nm]")
     g.add_argument("--torque-slew", type=float, dest="torque_slew_nmps", help="torque reference slew [Nm/s], 0 = none")
     g.add_argument("--speed-limit", type=float, dest="speed_limit_rpm", help="torque mode: torque fades out above this speed [rpm]")
+    g.add_argument("--active-rpm", type=float, dest="active_rpm",
+                   help="torque mode: all transistors off below this |speed| until the DUT turns [rpm], 0 = always on")
+    g.add_argument("--active-ramp", type=float, dest="active_ramp_s", help="torque setpoint ramp at every activation [s]")
+    g.add_argument("--no-load-rpm", type=float, dest="no_load_rpm", help="curve: speed at which the drive torque is 0 [rpm]")
+    g.add_argument("--drive", action="store_const", const=True, dest="drive",
+                   help="motor operation: the angle profile drives instead of loading (also sets --active-rpm 0)")
+    g.add_argument("--limits", help="limits JSON (min / max of every setting); default: limits.json next to this program")
+
+
+def set_angle_csv(p: Profile, path: str, name=None) -> None:
+    """the angle load of p from a profile of a CSV file"""
+    profiles = load_angle_csv(path)
+    if name is None:
+        if len(profiles) != 1:
+            raise ValueError(f"{os.path.basename(path)} has the profiles {', '.join(profiles)}: select one with --angle-profile")
+        name = next(iter(profiles))
+    if name not in profiles:
+        raise ValueError(f"no profile '{name}' in {os.path.basename(path)} (has: {', '.join(profiles)})")
+    pr = profiles[name]
+    p.angle_csv, p.angle_name, p.angle_deg, p.angle_nm = os.path.abspath(path), name, list(pr.angle), list(pr.load)
 
 
 def build_profile(a: argparse.Namespace) -> Profile:
     p = Profile.load(a.profile_file) if a.profile_file else Profile()
     for k in ("kind", "mode", "level", "low", "high", "t_delay", "t_rise", "t_high", "t_fall", "t_low", "repeat",
-              "t0", "fan_k", "amp", "ph", "angle_offset_deg", "blend_rpm", "load_max_nm", "torque_limit_nm",
-              "torque_slew_nmps", "speed_limit_rpm"):
+              "t0", "fan_k", "blend_rpm", "load_max_nm", "torque_limit_nm",
+              "torque_slew_nmps", "speed_limit_rpm", "active_rpm", "active_ramp_s", "no_load_rpm", "drive"):
         v = getattr(a, k, None)
         if v is not None:
             setattr(p, k, v)
+    if getattr(a, "angle_csv", None):
+        set_angle_csv(p, a.angle_csv, getattr(a, "angle_profile", None))
+    elif getattr(a, "angle_profile", None):
+        raise ValueError("--angle-profile needs --angle-csv")
+    if p.drive and getattr(a, "active_rpm", None) is None:
+        p.active_rpm = 0.0                      # the machine drives: nothing to wait for
     p.validate()
+    lim_path = getattr(a, "limits", None) or DEFAULT_LIMITS
+    if getattr(a, "limits", None) or os.path.isfile(lim_path):
+        Limits.load(lim_path).check(p)          # ValueError: outside the limits
     if a.save_profile:
         p.save(a.save_profile)
     return p
@@ -147,6 +175,47 @@ def cmd_vars(a, link) -> int:
     return 0
 
 
+def cmd_update(a) -> int:
+    """firmware update; afterwards a connect with the image's ELF and the ELF check"""
+    try:
+        info = dyno_boot.check_image(a.image)
+    except (OSError, ValueError) as e:
+        print(f"image not usable: {e}", file=sys.stderr)
+        return 1
+    if a.check_only:
+        print(info.summary())
+        return 0
+    if a.sim or not a.port:
+        print("update needs --port (not --sim)", file=sys.stderr)
+        return 1
+    last = [-1]
+
+    def progress(f):
+        p = int(100 * f)
+        if p // 10 != last[0] // 10:
+            print(f"  {p:3d} %", flush=True)
+        last[0] = p
+
+    try:
+        dyno_boot.update_firmware(a.image, a.port, a.baud, elf=a.elf or "", log=print, progress=progress)
+    except Exception as e:  # noqa: BLE001
+        print(f"update failed: {e}", file=sys.stderr)
+        return 1
+    elf = info.elf or a.elf
+    if not elf:
+        return 0
+    time.sleep(3.0)                                 # power-up of the new firmware
+    try:
+        link = open_link(a.port, elf, a.baud, a.motor)
+        bad = link.check_firmware()
+        link.close()
+    except Exception as e:  # noqa: BLE001
+        print(f"updated, but no connection afterwards: {e}", file=sys.stderr)
+        return 1
+    print("ELF check after the update: " + ("ok" if not bad else f"FAILED ({bad})"))
+    return 0 if not bad else 1
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="miniDyno command line", formatter_class=argparse.RawDescriptionHelpFormatter,
                                  epilog=__doc__)
@@ -169,11 +238,24 @@ def main(argv=None) -> int:
     s.set_defaults(fn=cmd_clear)
     s = sub.add_parser("vars", help="list the dyno variables found in the ELF")
     s.set_defaults(fn=cmd_vars)
+    s = sub.add_parser("update", help="load a new firmware (MDFU update image .bin) over the boot loader")
+    s.add_argument("--image", default=dyno_boot.DEFAULT_IMAGE,
+                   help="update image (default: the production build in dyno_hurst300.X/out)")
+    s.add_argument("--check-only", action="store_true", help="only check the image")
+    s.set_defaults(fn=None)
     a = ap.parse_args(argv)
+    if a.cmd == "update":                           # no X2Cscope link first: the board may be in the boot loader already
+        return cmd_update(a)
     try:
         link = open_link(a.port, a.elf, a.baud, a.motor, a.sim)
     except Exception as e:  # noqa: BLE001
         print(f"connection failed: {e}", file=sys.stderr)
+        return 1
+    mismatch = link.check_firmware()
+    if mismatch:
+        print(f"ELF does not match the firmware on the board ({mismatch}): load the firmware built with this ELF "
+              "or select the matching ELF", file=sys.stderr)
+        link.close()
         return 1
     try:
         return a.fn(a, link)

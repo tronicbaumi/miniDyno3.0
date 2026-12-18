@@ -112,6 +112,8 @@ static void QeiSetup(uint32_t cpr, bool swapAB)
     HAL_QEI_Enable();
 }
 
+static void QeiZero(void) { MCC_QEI_PositionCountWrite(0u); }
+
 static void Init(void)
 {
     HAL_PWM_SetPeriodIdentical(HAL_PARAM_PWM_PERIOD_COUNTS);
@@ -144,7 +146,7 @@ const MCF_MOTOR_HW mcfHwM1 = {
     .pwmDuty = PwmDuty, .pwmOff = PwmOff, .pwmMinimalImpact = PwmMinimalImpact, .pwmEnableMinDuty = PwmEnableMinDuty,
     .pwmBootstrapBegin = PwmBootstrapBegin, .pwmBootstrapPhase = PwmBootstrapPhase,
     .pwmFaultActive = PwmFaultActive, .pwmFaultClearBegin = PwmFaultClearBegin, .pwmFaultClearEnd = PwmFaultClearEnd,
-    .hallPort = HallPort, .qeiCount = QeiCount, .qeiSetup = QeiSetup,
+    .hallPort = HallPort, .qeiCount = QeiCount, .qeiSetup = QeiSetup, .qeiZero = QeiZero,
     .init = Init, .start = Start,
 };
 

@@ -1,0 +1,108 @@
+{
+  "format": "miniDyno limits",
+  "version": 1,
+  "limits": {
+    "torque_nm": {
+      "min": -0.31,
+      "max": 0.31,
+      "unit": "Nm",
+      "description": "torque references: const / trapezoid torque, constant load, motor torque setpoint"
+    },
+    "speed_rpm": {
+      "min": -6000.0,
+      "max": 6000.0,
+      "unit": "rpm",
+      "description": "speed references: const / trapezoid speed, motor speed setpoint"
+    },
+    "time_s": {
+      "min": 0.0,
+      "max": 3600.0,
+      "unit": "s",
+      "description": "trapezoid times: delay, rise, hold high, fall, hold low"
+    },
+    "repeat": {
+      "min": 0.0,
+      "max": 100000.0,
+      "unit": "",
+      "description": "trapezoid repeat count (0 = forever)"
+    },
+    "load_t0_nm": {
+      "min": -0.31,
+      "max": 0.31,
+      "unit": "Nm",
+      "description": "fan / angle load: constant part T0"
+    },
+    "fan_k_nm": {
+      "min": 0.0,
+      "max": 0.31,
+      "unit": "Nm",
+      "description": "fan load at 1000 rpm"
+    },
+    "angle_amp_nm": {
+      "min": -0.31,
+      "max": 0.31,
+      "unit": "Nm",
+      "description": "angle load: harmonic amplitudes"
+    },
+    "angle_phase_rad": {
+      "min": -7.0,
+      "max": 7.0,
+      "unit": "rad",
+      "description": "angle load: harmonic phases"
+    },
+    "angle_offset_deg": {
+      "min": -360.0,
+      "max": 360.0,
+      "unit": "deg",
+      "description": "angle load: angle offset"
+    },
+    "blend_rpm": {
+      "min": 1.0,
+      "max": 2000.0,
+      "unit": "rpm",
+      "description": "load models: sign blend around 0 rpm"
+    },
+    "load_max_nm": {
+      "min": 0.0,
+      "max": 0.31,
+      "unit": "Nm",
+      "description": "load models: load limit"
+    },
+    "torque_limit_nm": {
+      "min": 0.0,
+      "max": 0.31,
+      "unit": "Nm",
+      "description": "torque (current) limit"
+    },
+    "torque_slew_nmps": {
+      "min": 0.0,
+      "max": 100.0,
+      "unit": "Nm/s",
+      "description": "torque slew / motor torque ramp (0 = none)"
+    },
+    "speed_limit_rpm": {
+      "min": 0.0,
+      "max": 6000.0,
+      "unit": "rpm",
+      "description": "speed limit of torque control (torque fades out above)"
+    },
+    "speed_ramp_rpmps": {
+      "min": 0.0,
+      "max": 20000.0,
+      "unit": "rpm/s",
+      "description": "motor speed ramp (0 = maximum)"
+    },
+    "active_rpm": {
+      "min": 0.0,
+      "max": 3000.0,
+      "unit": "rpm",
+      "description": "dyno activation speed: transistors off below (0 = always on)"
+    },
+    "active_ramp_s": {
+      "min": 0.0,
+      "max": 10.0,
+      "unit": "s",
+      "description": "torque setpoint ramp at every activation"
+    }
+  }
+}

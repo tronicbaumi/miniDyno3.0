@@ -63,7 +63,19 @@ static volatile uint32_t bootEntryKey __attribute__((persistent, address(MDFU_BO
 #endif
     
 void MDFU_BootEntry(void)
-{        
+{
     bootEntryKey = MDFU_BOOT_ENTRY_KEY;
     MDFU_Reset();
 }
+
+#ifdef __XC__
+bool MDFU_BootEntryKeySet(void)
+{
+    return (bootEntryKey == MDFU_BOOT_ENTRY_KEY);
+}
+
+void MDFU_BootEntryKeyClear(void)
+{
+    bootEntryKey = 0u;
+}
+#endif

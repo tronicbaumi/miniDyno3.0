@@ -294,11 +294,14 @@
 /* ------------------------------------------------------------------ */
 /* Used by the generated production firmware only (the MC tuner writes these values from its encoder tab: lines,
  * counting direction of the calibration, A/B swap, offset, speed measurement).  With MCF_QEI_ENABLE = 1 the motor runs in
- * closed loop on the encoder angle from standstill (no I-f startup).  The first start after power-up finds the electrical
- * zero with MCF_QEI_ALIGN_I at 90 deg el and then 0 deg el (MCF_QEI_ALIGN_TIME each); the movement of the second step
- * checks the counting direction.  The harness firmware (mb_float.X) has its own encoder test mode (mcf.qei). */
+ * closed loop on the encoder angle from standstill (no I-f startup).  Right after power-up (qei.autoAlign = 1) the
+ * electrical zero is found with MCF_QEI_ALIGN_I at 90 deg el and then 0 deg el (MCF_QEI_ALIGN_TIME each), the encoder is
+ * checked with one mechanical revolution of the field forward and back (counts per revolution, direction, lost counts) and
+ * the decoder count is reset to 0 at electrical zero (see MCF_QEI_DATA in mcf_motor.h).  The harness firmware (mb_float.X)
+ * has its own encoder test mode (mcf.qei). */
 #define MCF_QEI_ENABLE          1.0f           /* 1 = commutation and speed loop on the encoder             */
-#define MCF_QEI_CPR             4096.0f        /*     counts per mechanical revolution (4 x lines)          */
+#define MCF_QEI_CPR             1000.0f        /*     counts per mechanical revolution (4 x lines): 250-line encoder,
+                                                      measured by the alignment sweep (qei.cprMeas = 1000) on 2026-12-09 */
 #define MCF_QEI_DIR             1.0f           /*     +1 / -1 counting direction for rising electrical angle */
 #define MCF_QEI_SWAP_AB         0.0f           /* 1 = A and B swapped in the decoder                         */
 #define MCF_QEI_OFFSET          0.0f           /* rad el  added to the encoder angle                         */

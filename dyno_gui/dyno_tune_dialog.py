@@ -1,6 +1,6 @@
 """dyno_tune_dialog.py -- window of the controller auto tuning (logic in dyno_tune.py)."""
-import pyqtgraph as pg
-from PyQt5 import QtCore, QtWidgets
+from PyQt5 import QtCore, QtWidgets             # before pyqtgraph: it uses the Qt binding imported first (else PySide6)
+import pyqtgraph as pg  # noqa: E402
 
 from dyno_core import SimLink
 from dyno_tune import LOOPS, Aborted, HilBackend, SimBackend, config_lines, tune

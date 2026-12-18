@@ -149,12 +149,18 @@ typedef struct
 #if MCF_QEI_BUILD
 /* Quadrature-encoder rotor position of one motor (visible and tunable over X2Cscope).
  * enable = 1: angle = dir * (pos - zero) / cpr * 2 pi * polePairs + offset, speed from the count over speedCycles control
- * cycles.  An incremental encoder does not know the angle at power-up: the FIRST start after power-up finds the electrical
- * zero with a d current (alignI) at 90 deg el and then at 0 deg el, alignTicks each (the rotor moves at most half an
- * electrical revolution; the second step must move it by about cpr / (4 polePairs) counts in the calibrated direction, else
- * MCF_FLT_QEI before any closed loop).  Every start after that runs in closed loop from standstill right away (no I-f
- * startup, no minimum speed): the decoder keeps counting while the motor is stopped or coasts.  The signals below are
- * updated in every control cycle, also while the motor is stopped (turn the shaft by hand) and with enable = 0. */
+ * cycles.  An incremental encoder does not know the angle at power-up, so it is ALIGNED - with autoAlign = 1 right after
+ * power-up (once the bus voltage is there; the motor moves without a command!), after a cleared QEI fault and on realign,
+ * else at the first start - and checked on the way:
+ *   ALIGN90 / ALIGN0  d current alignI at 90 deg el, then at 0 deg el (alignTicks each): the rotor must move, in the
+ *                     calibrated direction
+ *   SWEEP_FWD         the current vector turns one mechanical revolution forward at sweepRpm: the counts moved (cprMeas)
+ *                     must be cpr within +-5 %, the encoder angle must follow the field (sweepErrMax)
+ *   SWEEP_BACK        ... and one revolution back: the count must return (backErr, lost counts)
+ *   then the rotor is held at electrical zero and the decoder count is reset to 0 (zero = 0, zeroOk = 1).
+ * Any failed check: MCF_FLT_QEI, qei.error tells which.  Every start after that runs in closed loop from standstill right
+ * away (no I-f startup, no minimum speed): the decoder keeps counting while the motor is stopped or coasts.  The signals
+ * below are updated in every control cycle, also while the motor is stopped (turn the shaft by hand) and with enable = 0. */
 typedef struct
 {
     /* ---- parameters (start values from the configuration; writable while the motor is stopped) ---- */
@@ -168,7 +174,9 @@ typedef struct
     float    alignI;          /* d current of the alignment [A]                                           */
     float    simRpm;          /* TEST, only while the motor is stopped: != 0 replaces the decoder by a virtual encoder
                                  turning at simRpm [rpm mech] (checks angle and speed measurement)        */
-    uint16_t realign;         /* write 1 (while stopped): forget the zero, the next start aligns again    */
+    uint16_t realign;         /* write 1 (while stopped): forget the zero and align again (now with autoAlign, else at the next start) */
+    uint16_t autoAlign;       /* 1 = align right after power-up / a cleared QEI fault / realign, without a run command */
+    float    sweepRpm;        /* speed of the check sweep [rpm mech], 5 ... 300                           */
     /* ---- monitor ---- */
     uint16_t state;           /* MCF_QEI_STATE                                                            */
     uint16_t error;           /* MCF_QEI_ERR_* (last error)                                               */
@@ -178,6 +186,10 @@ typedef struct
     uint32_t zero;            /* count at electrical angle 0                                              */
     int32_t  alignMove;       /* counts moved by the second alignment step (expected dir * cpr / (4 pp))  */
     float    ratio;           /* alignMove / expected                                                     */
+    int32_t  cprMeas;         /* sweep: counts moved for one mechanical revolution of the field           */
+    int32_t  backErr;         /* sweep: count after the revolution back minus the count before (0 = no lost counts) */
+    float    sweepErrMax;     /* sweep: largest |encoder angle - field angle| [rad el]                    */
+    uint16_t alignCount;      /* successful alignments since power-up                                     */
     float    theta;           /* encoder angle used for the commutation [rad el]                          */
     float    omega;           /* speed [rad/s el]                                                         */
     float    rpm;             /* speed [rpm mech]                                                         */
@@ -189,8 +201,12 @@ typedef struct
     {
         uint32_t cprApplied, posPrev, posLast, simPos, stuckCnt, timer;
         int32_t  acc;         /* multi-turn count */
+        int32_t  accStart;    /* alignment: multi-turn count at the start of a step / sweep */
         uint16_t swapApplied, cnt, sim, fault;
+        uint16_t alignPending;/* align as soon as the motor is stopped and the bus voltage is there (autoAlign) */
+        uint16_t alignOnly;   /* this alignment was not started by a run command: stop afterwards unless one came */
         float    omegaF, simFrac;
+        float    sweepAng;    /* field angle of the sweep [rad el], 0 ... 2 pi polePairs */
     } x;
 } MCF_QEI_DATA;
 #endif
@@ -208,6 +224,7 @@ typedef struct
         float    torqueRefNm;     /* remote, mode 1: machine torque reference [N m], sign = + accelerates in the positive direction */
         float    torqueSlewNmps;  /* mode 1: torque reference slew limit [N m/s], 0 = none         */
         float    torqueLimitNm;   /* torque (current) limit in both modes [N m], 0 or above the motor's = motor limit */
+        float    speedRampRpmps;  /* mode 0, encoder: speed reference ramp [rpm/s] (also from 0 at the start), 0 = the motor's accel limit */
     } cmd;
 
     /* ---------------- measurements, all SI --------------------------- */
@@ -322,6 +339,7 @@ typedef struct
         bool      runRequest;
         bool      coastTracking;  /* STOPPING with iq = id = 0 and estimator running */
         bool      regenBlock;     /* bus voltage high: braking current suppressed */
+        bool      pwmAllOff;      /* all six transistors off (dyno activation gate waits), not the bootstrap pulses */
         float     vdcSupply;      /* tracked supply voltage [V]          */
         float     vdcRegenLimit;  /* braking suppressed above this [V]   */
         uint16_t  isrCount;
@@ -374,7 +392,10 @@ bool MCF_MotorIsActive(const MCF_MOTOR *m);
 /* dynamometer profile engine (mcf_dyno.c) */
 void MCF_DynoInit(MCF_MOTOR *m);                         /* defaults of the dyno parameters                          */
 void MCF_DynoTick(MCF_MOTOR *m);                         /* every 1 ms from MCF_MotorTick, remote mode only          */
+void MCF_DynoHeartbeat(MCF_MOTOR *m);                    /* every 1 ms in remote mode (dyno and motor operation)     */
+bool MCF_DynoGate(MCF_MOTOR *m);                         /* every 1 ms in remote mode: activation gate, false = keep off */
 void MCF_DynoMonitor(MCF_MOTOR *m);                      /* every 1 ms: quadrant, torque / power outputs             */
+void MCF_DynoAngleTable(MCF_MOTOR *m);                   /* every 1 ms: angTbl -> table in use when angleDirty       */
 float MCF_DynoFastStep(MCF_MOTOR *m, float iqNow);
 float MCF_DynoSpeedFade(const MCF_DYNO *d, float torque, float rpm);   /* torque fades out above dyno.speedLimitRpm */       /* every control cycle in torque mode: angle load -> iq     */
 
