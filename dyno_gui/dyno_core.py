@@ -958,6 +958,11 @@ class DynoLink:
         return int(d.get("qei.state", 0)) in (1, 2, 4, 5)
 
 
+# motor model of the simulator, as the firmware configuration (mcf_config_m1.h: 1.5 MCF_KE_MECH, MCF_RS)
+SIM_KT_NM_PER_A = 0.0696
+SIM_RS_OHM = 0.241
+
+
 class SimLink(DynoLink):
     """Offline stand-in with the same interface: a DUT turning at a slowly varying speed, a first-order torque loop."""
 
@@ -1151,9 +1156,10 @@ class SimLink(DynoLink):
         d = {
             "t": now - self.t_start,
             "dyno.speedRpm": self.rpm, "dyno.torqueNm": self.torque, "dyno.powerW": pmech,
-            "dyno.elecPowerW": pmech * 1.1 + 2.0 + 20.0 * self.torque ** 2, "dyno.refOut": self.ref,
+            # as the firmware in steady state: mechanical power + copper loss 1.5 Rs iq^2 (id = 0, no inverter losses)
+            "dyno.elecPowerW": pmech + 1.5 * SIM_RS_OHM * (self.torque / SIM_KT_NM_PER_A) ** 2, "dyno.refOut": self.ref,
             "sys.state": 3 if (self.running and (self.motor_mode or getattr(self, "gate", 2) == 2)) else 1, "sys.faults": 0, "meas.vdc": 24.0,
-            "meas.idq.q": self.torque / 0.0696,
+            "meas.idq.q": self.torque / SIM_KT_NM_PER_A,
             "dyno.quadrant": 0 if abs(self.rpm) < 20 or abs(self.torque) < 0.002 else
             (1 if self.rpm > 0 and self.torque > 0 else 2 if self.rpm < 0 and self.torque > 0 else 3 if self.rpm < 0 else 4),
             "dyno.phase": self.eng.phase if (self.eng and p and p.kind == "trap") else 0,

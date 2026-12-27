@@ -58,6 +58,28 @@ Under each display the min / max since the last *Reset min / max*.
 `dyno_cli.py --help` / `run --help` list all options; GUI accepts the same ones. Profiles are JSON (GUI File menu, CLI `--save-profile`/`--profile-file`).
 CLI exit code: 0 ok, 1 error, 2 fault.
 
+## Touch GUI for a Raspberry Pi 4 (`dyno_touch.py`, 1024x600)
+Simplified front end for a Pi 4 with a 1024x600 touch screen: same engine (`dyno_core.py`) and firmware, full screen,
+large buttons, numbers typed on an on-screen key pad. STOP stays on every page. Needs Raspberry Pi OS (64 bit) with
+desktop, Bookworm or newer (pyx2cscope needs Python 3.10+).
+
+    sh install_pi.sh               # packages, .venv, serial port permission, menu entry
+    sh install_pi.sh --autostart   # also start it at every login
+    ./.venv/bin/python dyno_touch.py               # or --sim --windowed for a demo without hardware
+
+Copy the ELF of the firmware **running on the board** (`dyno_hurst300.X/out/dyno_hurst300/dyno_hurst300.elf`, not in
+git) next to `dyno_touch.py`, and again after every firmware change; a mismatch refuses the connection. Log out and in
+once after the installation (group `dialout`). CSV recordings go to `~/dyno_logs`.
+
+| page | content |
+|---|---|
+| Control | DYNO: constant, trapezoid, fan, constant load, angle load (the preset loads only), 4 presets (*Save*, then tap a preset to overwrite it), *Limits*. MOTOR: speed or torque control with the constant setpoint. Live values |
+| Graph | torque, speed, power and reference of the last run |
+| Setup | port, ELF file, simulator, DUT convention, CSV recording, encoder re-align, quit |
+
+Only in the desktop GUI: firmware update / boot loader programming, Magtrol torque sensor, controller auto tuning, angle
+load editor and CSV import, motor profiles, profile and limits files (the touch GUI reads `limits.json`).
+
 ## Operating mode (switch at the top of the main screen)
 * **DYNO**: the firmware profile engine drives the machine (profiles below); torque / power optionally in the DUT convention.
   **While the profile runs, every value can be changed live** (levels / torques, times, repeat count, load model, the CSV
